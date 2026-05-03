@@ -1,0 +1,194 @@
+"""Vision module — convert PDF images into searchable text descriptions.
+
+Image content in PDFs (charts, diagrams, photos, hand-drawn flows) is invisible
+to a text-only retrieval pipeline. This module captions each image with a
+vision LLM at INDEX time so the description becomes a regular searchable chunk
+indistinguishable from real text. Cost is paid once during indexing, not per
+query.
+
+Backends:
+  VISION_BACKEND=nvidia (default) → meta/llama-3.2-11b-vision-instruct
+  VISION_BACKEND=gemini            → gemini-2.5-flash (multimodal)
+  VISION_BACKEND=none              → image captioning disabled
+
+Filtering:
+  We skip tiny logos, page-header decorations, very-low-aspect-ratio bars, etc.
+  See `is_meaningful_image` for the heuristics.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional
+
+
+def active_backend() -> str:
+    return os.getenv("VISION_BACKEND", "nvidia").strip().lower()
+
+
+def is_enabled() -> bool:
+    if active_backend() == "none":
+        return False
+    if os.getenv("INDEX_IMAGES", "true").strip().lower() in ("0", "false", "no"):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Image filtering: skip junk so we don't spend vision-LLM tokens on it
+# ---------------------------------------------------------------------------
+
+def is_meaningful_image(width: int, height: int, n_bytes: int) -> bool:
+    """Filter out logos, decorative bars, page furniture, pixel-thin separators."""
+    if width < 80 or height < 80:
+        return False  # tiny → likely icon/logo
+    aspect = max(width, height) / max(1, min(width, height))
+    if aspect > 12:
+        return False  # ribbon / divider / page header bar
+    if width * height < 8_000:
+        return False  # too small to carry meaningful info
+    if n_bytes < 1500:
+        return False  # almost certainly a glyph or single-color fill
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Caption prompt — keep it tight so descriptions are short, factual, indexable
+# ---------------------------------------------------------------------------
+
+CAPTION_PROMPT = (
+    "You are a concise OCR + chart-reading assistant for a document QA system. "
+    "Look at this image extracted from a PDF page and describe its informational "
+    "content in 2-5 short sentences. Rules:\n"
+    "1. If it's a chart/graph: name the chart type, axes, units, the metrics shown, "
+    "  and copy any visible numbers/labels VERBATIM.\n"
+    "2. If it's a table: list rows and columns with their values.\n"
+    "3. If it's a diagram/flowchart: name the entities and the relationships.\n"
+    "4. If it's a photo or illustration: describe what is shown plainly.\n"
+    "5. If the image has no informational content (decorative banner, blank, "
+    "  watermark), reply with EXACTLY: SKIP\n"
+    "Do not invent data. Do not add commentary. Be specific."
+)
+
+
+# ---------------------------------------------------------------------------
+# Backend dispatch
+# ---------------------------------------------------------------------------
+
+def _nvidia_describe(image_bytes: bytes, mime: str = "image/png") -> Optional[str]:
+    from openai import OpenAI
+    api_key = os.getenv("NVIDIA_API_KEY")
+    if not api_key:
+        raise RuntimeError("NVIDIA_API_KEY not set")
+    base_url = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+    model = os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct")
+    client = OpenAI(api_key=api_key, base_url=base_url)
+    b64 = base64.b64encode(image_bytes).decode()
+
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            r = client.chat.completions.create(
+                model=model,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": CAPTION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ],
+                }],
+                max_tokens=350,
+                temperature=0.0,
+            )
+            return (r.choices[0].message.content or "").strip()
+        except Exception as e:
+            last = e
+            msg = str(e)
+            if "429" in msg or "rate" in msg.lower():
+                time.sleep(min(2 ** attempt * 5, 30))
+            else:
+                time.sleep(min(2 ** attempt, 8))
+    raise RuntimeError(f"NVIDIA vision failed: {last}")
+
+
+def _gemini_describe(image_bytes: bytes, mime: str = "image/png") -> Optional[str]:
+    from google import genai
+    from google.genai import types
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY not set")
+    model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash")
+    client = genai.Client(api_key=api_key)
+
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            r = client.models.generate_content(
+                model=model,
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime),
+                    CAPTION_PROMPT,
+                ],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            return (r.text or "").strip()
+        except Exception as e:
+            last = e
+            time.sleep(min(2 ** attempt, 10))
+    raise RuntimeError(f"Gemini vision failed: {last}")
+
+
+def describe_image(image_bytes: bytes, mime: str = "image/png") -> Optional[str]:
+    """Return a textual description of the image, or None if SKIPPED / failed."""
+    if not is_enabled():
+        return None
+    backend = active_backend()
+    try:
+        if backend == "nvidia":
+            text = _nvidia_describe(image_bytes, mime)
+        elif backend == "gemini":
+            text = _gemini_describe(image_bytes, mime)
+        else:
+            return None
+    except Exception:
+        # Vision failures must NEVER break indexing.
+        return None
+    if not text:
+        return None
+    if text.strip().upper().startswith("SKIP"):
+        return None
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Concurrent batch helper — captioning N images is the slowest indexing step
+# ---------------------------------------------------------------------------
+
+def describe_batch(images: list[dict], max_workers: int = 4,
+                   on_progress=None) -> list[Optional[str]]:
+    """images: [{ 'bytes': b'...', 'mime': 'image/png' }, ...]  (order preserved).
+    Returns parallel list of descriptions (None for skipped/failed)."""
+    if not images or not is_enabled():
+        return [None] * len(images)
+
+    out: list[Optional[str]] = [None] * len(images)
+    done = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {
+            ex.submit(describe_image, im["bytes"], im.get("mime", "image/png")): i
+            for i, im in enumerate(images)
+        }
+        for f in as_completed(futures):
+            i = futures[f]
+            try:
+                out[i] = f.result()
+            except Exception:
+                out[i] = None
+            done += 1
+            if on_progress:
+                try: on_progress(done, len(images))
+                except Exception: pass
+    return out
