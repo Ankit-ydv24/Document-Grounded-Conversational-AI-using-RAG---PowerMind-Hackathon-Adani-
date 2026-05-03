@@ -550,15 +550,20 @@ def _append_image_chunks(
         if not cap:
             continue
         fname = (image_filenames or {}).get((page.page, img.index)) or img.filename
+        # If the vision model extracted a markdown table from a chart/graph,
+        # treat it as a table chunk so it flows through full table enrichment
+        # (row/column/value facts, structured relationships, surrounding context).
+        has_table = "|" in cap and "\n|" in cap
+        chunk_kind = "table" if has_table else "image"
         chunks.append(Chunk(
             chunk_id=cid,
             page=page.page,
             text=normalize_pdf_text(f"[Image on page {page.page}] {cap}"),
-            kind="image",
+            kind=chunk_kind,
             image_file=fname,
             doc_id=page.doc_id,
             section=page.section,
-            content_type="image",
+            content_type=chunk_kind,
         ))
         cid += 1
     return cid
