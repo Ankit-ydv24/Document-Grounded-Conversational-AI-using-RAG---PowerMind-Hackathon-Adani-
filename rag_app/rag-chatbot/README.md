@@ -1,36 +1,87 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# RAG Chatbot Frontend
 
-## Getting Started
+This is the Next.js frontend for the document-grounded RAG chatbot. It connects to the FastAPI backend in the parent workspace and provides the landing page, auth screens, and the full chatbot demo with document upload, streaming answers, citations, and feedback.
 
-First, run the development server:
+## Features
+
+- Landing page with a `Get Started` entry point into the chatbot demo.
+- Document upload for PDF files, with indexing status and document management.
+- Streaming chat responses with markdown rendering.
+- Clickable citations and a retrieved-chunk side panel.
+- Theme-matched UI that follows the dark green visual style of the website.
+
+## Prerequisites
+
+- Node.js 18+.
+- The backend server running from the parent project.
+
+The frontend expects the API at `http://localhost:8000` by default.
+
+## Setup
+
+From the `rag-chatbot` folder:
+
+```bash
+npm install
+```
+
+If your backend runs on a different host or port, create a `.env.local` file:
+
+```bash
+NEXT_PUBLIC_RAG_API_BASE_URL=http://localhost:8000
+```
+
+## Run the App
+
+Start the frontend:
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Backend
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Before using the chatbot, start the FastAPI backend from the project root:
 
-## Learn More
+```bash
+uvicorn server:app --reload --port 8000
+```
 
-To learn more about Next.js, take a look at the following resources:
+The frontend uses these backend endpoints:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- `GET /api/info`
+- `GET /api/documents`
+- `POST /api/documents`
+- `GET /api/documents/{doc_id}/suggestions`
+- `POST /api/documents/{doc_id}/chat/stream`
+- `POST /api/feedback`
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Main Routes
 
-## Deploy on Vercel
+- `/` - marketing landing page.
+- `/demo` - authenticated chatbot workspace.
+- `/login` and `/signup` - local demo auth flow.
+- `/profile` - basic user profile page.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Project Structure
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `app/` - Next.js routes and page layouts.
+- `components/` - shared landing page and UI components.
+- `context/` - client-side auth state.
+- `lib/` - API helpers and route utilities.
+
+## Notes
+
+- Chat answers are rendered as markdown.
+- Clicking a citation opens the retrieved chunk details in the side panel.
+- Clicking the page number opens the PDF directly at that page.
+
+## Lint
+
+```bash
+npm run lint
+```
+
+If lint reports unrelated issues in other components, they are outside the chatbot integration changes.
