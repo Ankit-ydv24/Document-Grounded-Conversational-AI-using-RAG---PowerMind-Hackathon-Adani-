@@ -22,9 +22,9 @@ _last_call_at: float = 0.0
 _known_dim: int | None = None
 
 
-# ---------------------------------------------------------------------------
+
 # Common helpers
-# ---------------------------------------------------------------------------
+
 
 def active_backend() -> str:
     return os.getenv("EMBED_BACKEND", "nvidia").strip().lower()

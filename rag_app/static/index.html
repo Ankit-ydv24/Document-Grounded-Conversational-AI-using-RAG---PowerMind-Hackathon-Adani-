@@ -632,11 +632,12 @@
         const v = cur.trim();
         if (!v) return;
         // Pull citation tags out of the line (there can be more than one)
-        const tags = [...v.matchAll(/\[(p\d+(?::c\d+)?)\]/g)].map(x => `[${x[1]}]`);
+        const tags = [...v.matchAll(/\[((?:[A-Za-z0-9._-]+:)?p\d+(?::c\d+)?)\]/g)].map(x => `[${x[1]}]`);
         // Pull a quoted snippet if present
         const q = v.match(/[“"](.+?)["”]/);
         const quote = q ? q[1] : v.replace(/^[-•*]\s*/, '').replace(/\[(p\d+(?::c\d+)?)\]/g, '').trim();
-        evidence.push({ tags, quote });
+        const cleanQuote = quote.replace(/\[((?:[A-Za-z0-9._-]+:)?p\d+(?::c\d+)?)\]/g, '').trim();
+        evidence.push({ tags, quote: cleanQuote });
       };
       for (const line of lines) {
         if (/^\s*([-•*]|\d+[.)])\s+/.test(line)) {
@@ -657,7 +658,7 @@
   function renderAnswerHtml(text) {
     let html = marked.parse(text || '', { breaks: true, gfm: true });
     // Replace [pX:cY] with chip buttons BEFORE sanitizing so DOMPurify keeps them
-    html = html.replace(/\[(p\d+(?::c\d+)?)\]/g, (_m, tag) => {
+    html = html.replace(/\[((?:[A-Za-z0-9._-]+:)?p\d+(?::c\d+)?)\]/g, (_m, tag) => {
       const cite = `[${tag}]`;
       return `<button type="button" class="cite-chip" data-cite="${cite.replace(/"/g,'&quot;')}">${cite}</button>`;
     });

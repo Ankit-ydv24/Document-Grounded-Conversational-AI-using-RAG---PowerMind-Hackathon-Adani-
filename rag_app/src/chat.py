@@ -175,7 +175,8 @@ class ConversationalRAG:
             r = llm.answer(question=rewritten, context_block=ctx, history=self.history)
             ans_text = r["text"]
             usage = r["usage"]
-            if ans_text.strip().lower().startswith("not found in the document"):
+            if "not found in the document" in ans_text.lower():
+                ans_text = llm.NOT_FOUND
                 refused = True
 
         self.history.append({"role": "user", "content": question})

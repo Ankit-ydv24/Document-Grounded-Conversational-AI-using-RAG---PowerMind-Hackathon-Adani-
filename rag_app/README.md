@@ -5,6 +5,31 @@ retrieve relevant chunks, and answer questions **only** from the document — wi
 inline page-level citations and an honest "Not found in the document." when the
 answer isn't supported.
 
+## Document intelligence engine
+
+This build now supports hierarchical, multi-document RAG in addition to the
+original single-document chat flow:
+
+| Layer | Implementation |
+|---|---|
+| Structured ingestion | PyMuPDF text, `find_tables()`, lightweight layout blocks, page number, best-effort section, and stable `doc_id` |
+| Content enrichment | `src/enrichment.py` detects text/table/mixed/image chunks, converts tables into row/column/value facts, extracts metric sentences, and captures chart/trend mentions from surrounding text |
+| Hierarchical summaries | `src/summarizer.py` precomputes page summaries and document summaries in the required structured Markdown formats |
+| Hierarchical indices | `src/hierarchical.py` stores separate FAISS+BM25 indices for chunk, page-summary, and document-summary levels |
+| Multi-document retrieval | `MultiDocumentRetriever` searches each ready document, keeps `doc_id` on every hit, deduplicates citations, and merges/reranks globally |
+| Query routing | `src/intelligence.py` routes factual, summary, and comparison queries to the right retrieval levels |
+| Grounded answers | Responses use `## Answer`, `## Evidence`, and `## Comparison` when applicable, with citations like `[doc_id:pX:cY]`; unsupported answers return exactly `Not found in the documents` |
+
+Precomputed artifacts are cached under each document's storage directory:
+
+```text
+storage/<doc_id>/
+  faiss.index, bm25.pkl, chunks.json
+  page_index/faiss.index, page_index/bm25.pkl, page_index/chunks.json
+  document_index/faiss.index, document_index/bm25.pkl, document_index/chunks.json
+  summaries.json
+```
+
 Free to run end-to-end on either of two backends — pick via `.env`:
 
 | | NVIDIA NIM (default) | Google Gemini |
@@ -164,6 +189,12 @@ streamlit run app.py
 
 Upload any PDF, paste your key in the sidebar, chat away.
 
+CLI multi-document comparison:
+
+```bash
+python main.py --pdf ./fy25.pdf ./fy26.pdf --ask "Compare the key revenue and EBITDA trends."
+```
+
 ## Project layout
 
 ```
@@ -194,6 +225,8 @@ rag_app/
 | `GET  /api/documents/{id}` | poll for status (`pending` → `indexing` → `ready`/`error`) |
 | `DELETE /api/documents/{id}` | remove from disk |
 | `GET  /api/documents/{id}/pdf` | serve original PDF |
+| `GET  /api/documents/{id}/summaries` | return cached page and document summaries |
+| `POST /api/chat` | multi-document chat over all ready docs, or a `doc_ids` subset |
 | `POST /api/documents/{id}/chat` | body: `{question, history[], top_k}` → `{answer, rewritten, hits[]}` |
 
 ## How the must-pass tests behave

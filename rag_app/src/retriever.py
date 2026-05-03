@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import pickle
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List, Tuple
 
@@ -61,12 +61,7 @@ class HybridRetriever:
         with open(d / "bm25.pkl", "wb") as f:
             pickle.dump(self.bm25, f)
         with open(d / "chunks.json", "w", encoding="utf-8") as f:
-            json.dump(
-                [{"chunk_id": c.chunk_id, "page": c.page, "text": c.text,
-                  "kind": c.kind, "image_file": c.image_file}
-                 for c in self.chunks],
-                f, ensure_ascii=False,
-            )
+            json.dump([asdict(c) for c in self.chunks], f, ensure_ascii=False)
 
     @classmethod
     def load(cls, dirpath: str | Path) -> "HybridRetriever":

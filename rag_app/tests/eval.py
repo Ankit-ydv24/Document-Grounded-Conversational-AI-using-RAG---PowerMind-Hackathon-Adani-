@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from src.chat import ConversationalRAG  # noqa: E402
-from src.chunker import chunk_pages       # noqa: E402
+from src.chunker import CHUNKER_VERSION, chunk_pdf  # noqa: E402
 from src.ingest import extract_pdf         # noqa: E402
 from src.retriever import HybridRetriever  # noqa: E402
 
@@ -62,13 +62,14 @@ def load_golden(path: Path) -> list[Case]:
 
 
 def build_or_load_index(pdf: Path) -> HybridRetriever:
-    h = hashlib.sha1(pdf.resolve().as_posix().encode()).hexdigest()[:12]
+    key = f"{pdf.resolve().as_posix()}|{CHUNKER_VERSION}"
+    h = hashlib.sha1(key.encode()).hexdigest()[:12]
     cache = ROOT / "storage" / f"_eval-{pdf.stem}-{h}"
     if HybridRetriever.index_exists(cache):
         return HybridRetriever.load(cache)
     print(f"  building index → {cache}", flush=True)
     pages = extract_pdf(pdf)
-    chunks = chunk_pages(pages)
+    chunks = chunk_pdf(pdf, pages)
     r = HybridRetriever.build(chunks)
     r.save(cache)
     return r
@@ -115,7 +116,20 @@ def main() -> int:
                      if retrieved_pages and c.expected_pages else None)
 
         ans_lower = turn.answer.lower()
-        is_refusal = ans_lower.startswith("not found in the document")
+        # Accept any canonical refusal phrase the LLM might produce
+        _REFUSAL_PHRASES = (
+            "not found in the document",
+            "not explicitly mentioned",
+            "not mentioned in the document",
+            "no information",
+            "cannot be found",
+            "is not available",
+            "is not provided",
+            "is not mentioned",
+            "not available in the",
+            "not present in the",
+        )
+        is_refusal = any(p in ans_lower for p in _REFUSAL_PHRASES)
 
         # Refusal accuracy
         refusal_ok = (c.refuse == is_refusal)

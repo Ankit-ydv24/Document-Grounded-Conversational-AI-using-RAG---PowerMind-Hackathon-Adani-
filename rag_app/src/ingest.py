@@ -1,7 +1,8 @@
 """PDF ingestion: extracts page-aware text + tables using PyMuPDF.
 
-Returns list of Page dicts: { page: int, text: str, tables: list[str] }.
-We keep tables separately so the chunker can preserve them as atomic units.
+Returns page-aware records with text, tables, layout metadata, and optional
+document identifiers. We keep tables separately so the chunker can preserve them
+as atomic units.
 """
 from __future__ import annotations
 
@@ -41,10 +42,14 @@ class Page:
     text: str
     tables: List[str] = field(default_factory=list)
     images: List[ImageRef] = field(default_factory=list)
+    doc_id: str = ""
+    section: str = ""
+    layout: List[dict] = field(default_factory=list)
 
 
 _WS = re.compile(r"[ \t]+")
 _MULTI_NL = re.compile(r"\n{3,}")
+_SECTION_RE = re.compile(r"^([A-Z][A-Za-z0-9&.,:/() \-]{4,90})$")
 
 
 def _clean(text: str) -> str:
@@ -52,6 +57,46 @@ def _clean(text: str) -> str:
     text = _WS.sub(" ", text)
     text = _MULTI_NL.sub("\n\n", text)
     return text.strip()
+
+
+def _extract_layout(page: fitz.Page) -> List[dict]:
+    """Extract lightweight layout blocks from PyMuPDF's structured text dict."""
+    blocks: List[dict] = []
+    try:
+        raw = page.get_text("dict", sort=True) or {}
+    except Exception:
+        return blocks
+
+    for block in raw.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        lines: List[str] = []
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            txt = "".join(span.get("text", "") for span in spans).strip()
+            if txt:
+                lines.append(txt)
+        text = _clean("\n".join(lines))
+        if not text:
+            continue
+        blocks.append({
+            "bbox": [round(float(v), 2) for v in block.get("bbox", [])[:4]],
+            "text": text[:1000],
+        })
+    return blocks
+
+
+def _guess_section(text: str, previous: str = "") -> str:
+    """Best-effort section detection from prominent early lines."""
+    lines = [ln.strip(" -:|") for ln in text.splitlines()[:12] if ln.strip()]
+    for line in lines:
+        if len(line) < 5 or len(line) > 90:
+            continue
+        if _SECTION_RE.match(line) and sum(ch.isalpha() for ch in line) >= 4:
+            return line
+        if line.isupper() and any(ch.isalpha() for ch in line):
+            return line.title()
+    return previous
 
 
 def _table_to_markdown(rows: List[List[str | None]]) -> str:
@@ -105,7 +150,7 @@ def _extract_images(doc: fitz.Document, page: fitz.Page, page_no: int) -> List[I
     return out
 
 
-def extract_pdf(pdf_path: str | Path, *, with_images: bool = True) -> List[Page]:
+def extract_pdf(pdf_path: str | Path, *, with_images: bool = True, doc_id: str = "") -> List[Page]:
     """Extract page-by-page text, tables, and (optionally) images from a PDF."""
     pdf_path = Path(pdf_path)
     if not pdf_path.exists():
@@ -113,10 +158,13 @@ def extract_pdf(pdf_path: str | Path, *, with_images: bool = True) -> List[Page]
 
     pages: List[Page] = []
     doc = fitz.open(pdf_path)
+    current_section = ""
     try:
         for i, page in enumerate(doc, start=1):
             text = page.get_text("text", sort=True) or ""
             text = _clean(text)
+            layout = _extract_layout(page)
+            current_section = _guess_section(text, current_section)
 
             tables: List[str] = []
             try:
@@ -133,7 +181,15 @@ def extract_pdf(pdf_path: str | Path, *, with_images: bool = True) -> List[Page]
                 pass
 
             images = _extract_images(doc, page, i) if with_images else []
-            pages.append(Page(page=i, text=text, tables=tables, images=images))
+            pages.append(Page(
+                page=i,
+                text=text,
+                tables=tables,
+                images=images,
+                doc_id=doc_id,
+                section=current_section,
+                layout=layout,
+            ))
     finally:
         doc.close()
     return pages

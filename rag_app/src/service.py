@@ -16,13 +16,21 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from . import embeddings as _embeddings
 from . import vision as _vision
-from .chunker import chunk_pages
+from .chunker import CHUNKER_VERSION, chunk_pdf
+from .enrichment import enrich_chunks
+from .hierarchical import HierarchicalRetriever, MultiDocumentRetriever
 from .ingest import extract_pdf
 from .retriever import HybridRetriever
+from .summarizer import (
+    build_document_summary,
+    build_page_summaries,
+    save_summaries,
+    summaries_to_chunks,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,11 +46,14 @@ class DocMeta:
     chunks: int = 0
     table_chunks: int = 0
     image_chunks: int = 0
+    page_summaries: int = 0
+    document_summaries: int = 0
     status: str = "pending"        # pending | indexing | embedding | ready | error
     stage: str = ""                # human-readable progress string for the UI
     error: Optional[str] = None
     backend: str = ""
     model: str = ""
+    chunker: str = ""
     created_at: float = field(default_factory=time.time)
 
 
@@ -60,7 +71,9 @@ def _read_meta(doc_id: str) -> Optional[DocMeta]:
         return None
     try:
         with open(p, "r", encoding="utf-8") as f:
-            return DocMeta(**json.load(f))
+            raw = json.load(f)
+        allowed = set(DocMeta.__dataclass_fields__)
+        return DocMeta(**{k: v for k, v in raw.items() if k in allowed})
     except Exception:
         return None
 
@@ -94,6 +107,7 @@ def delete_document(doc_id: str) -> bool:
         return False
     shutil.rmtree(d)
     _retriever_cache.pop(doc_id, None)
+    _hierarchical_cache.pop(doc_id, None)
     return True
 
 
@@ -137,10 +151,11 @@ def _do_index(doc_id: str) -> None:
         meta.stage = "extracting"
         meta.backend = _embeddings.active_backend()
         meta.model = _embeddings.active_model()
+        meta.chunker = CHUNKER_VERSION
         _write_meta(meta)
 
         pdf = _doc_dir(doc_id) / "source.pdf"
-        pages = extract_pdf(pdf, with_images=_vision.is_enabled())
+        pages = extract_pdf(pdf, with_images=_vision.is_enabled(), doc_id=doc_id)
         meta.pages = len(pages)
         n_imgs = sum(len(p.images) for p in pages)
         _write_meta(meta)
@@ -183,16 +198,37 @@ def _do_index(doc_id: str) -> None:
         # ---- Chunking ----
         meta.stage = "chunking"
         _write_meta(meta)
-        chunks = chunk_pages(pages, image_captions=image_captions, image_filenames=image_filenames)
+        chunks = chunk_pdf(pdf, pages, image_captions=image_captions, image_filenames=image_filenames)
+        chunks = enrich_chunks(chunks, pages)
         meta.chunks = len(chunks)
         meta.table_chunks = sum(1 for c in chunks if c.kind == "table")
         meta.image_chunks = sum(1 for c in chunks if c.kind == "image")
         _write_meta(meta)
 
-        # ---- Embedding + indexing ----
-        meta.stage = f"embedding {meta.chunks} chunks"
+        # ---- Hierarchical summarization ----
+        meta.stage = "summarizing pages and document"
         _write_meta(meta)
-        retriever = HybridRetriever.build(chunks)
+        page_summaries = build_page_summaries(pages, chunks)
+        doc_summary = build_document_summary(doc_id, pages, page_summaries)
+        save_summaries(_doc_dir(doc_id) / "summaries.json", page_summaries, doc_summary)
+        page_summary_chunks, document_summary_chunks = summaries_to_chunks(page_summaries, doc_summary)
+        meta.page_summaries = len(page_summary_chunks)
+        meta.document_summaries = len(document_summary_chunks)
+        _write_meta(meta)
+
+        # ---- Embedding + hierarchical indexing ----
+        meta.stage = (
+            f"embedding {meta.chunks} chunks, "
+            f"{meta.page_summaries} page summaries, "
+            f"{meta.document_summaries} document summaries"
+        )
+        _write_meta(meta)
+        retriever = HierarchicalRetriever.build(
+            doc_id,
+            chunks=chunks,
+            page_summary_chunks=page_summary_chunks,
+            document_summary_chunks=document_summary_chunks,
+        )
         retriever.save(_doc_dir(doc_id))
 
         meta.status = "ready"
@@ -211,18 +247,28 @@ def ingest_pdf(name: str, pdf_bytes: bytes) -> DocMeta:
     """Persist + kick off background indexing. Returns meta immediately."""
     h = hashlib.sha1(pdf_bytes).hexdigest()[:12]
     doc_id = f"{Path(name).stem.replace(' ', '_')[:40]}-{h}"
+    d = _doc_dir(doc_id)
 
     existing = _read_meta(doc_id)
-    if existing and existing.status == "ready":
+    if (
+        existing
+        and existing.status == "ready"
+        and existing.chunker == CHUNKER_VERSION
+        and HierarchicalRetriever.index_exists(d)
+    ):
         return existing  # exact same content already indexed
 
-    d = _doc_dir(doc_id)
     d.mkdir(parents=True, exist_ok=True)
     (d / "source.pdf").write_bytes(pdf_bytes)
 
-    meta = DocMeta(id=doc_id, name=name, status="pending",
-                   backend=_embeddings.active_backend(),
-                   model=_embeddings.active_model())
+    meta = DocMeta(
+        id=doc_id,
+        name=name,
+        status="pending",
+        backend=_embeddings.active_backend(),
+        model=_embeddings.active_model(),
+        chunker=CHUNKER_VERSION,
+    )
     _write_meta(meta)
 
     t = threading.Thread(target=_do_index, args=(doc_id,), daemon=True)
@@ -235,6 +281,7 @@ def ingest_pdf(name: str, pdf_bytes: bytes) -> DocMeta:
 # ---------------------------------------------------------------------------
 
 _retriever_cache: Dict[str, HybridRetriever] = {}
+_hierarchical_cache: Dict[str, HierarchicalRetriever] = {}
 _cache_lock = threading.Lock()
 
 
@@ -250,6 +297,33 @@ def get_retriever(doc_id: str) -> Optional[HybridRetriever]:
         return r
 
 
+def get_hierarchical_retriever(doc_id: str) -> Optional[HierarchicalRetriever]:
+    with _cache_lock:
+        if doc_id in _hierarchical_cache:
+            return _hierarchical_cache[doc_id]
+        d = _doc_dir(doc_id)
+        if not HybridRetriever.index_exists(d):
+            return None
+        r = HierarchicalRetriever.load(doc_id, d)
+        _hierarchical_cache[doc_id] = r
+        return r
+
+
+def get_multi_document_retriever(doc_ids: Optional[Iterable[str]] = None) -> MultiDocumentRetriever:
+    wanted = set(doc_ids or [])
+    retrievers: List[HierarchicalRetriever] = []
+    for meta in list_documents():
+        if meta.status != "ready":
+            continue
+        if wanted and meta.id not in wanted:
+            continue
+        retriever = get_hierarchical_retriever(meta.id)
+        if retriever:
+            retrievers.append(retriever)
+    return MultiDocumentRetriever(retrievers)
+
+
 def reset_retriever_cache() -> None:
     with _cache_lock:
         _retriever_cache.clear()
+        _hierarchical_cache.clear()

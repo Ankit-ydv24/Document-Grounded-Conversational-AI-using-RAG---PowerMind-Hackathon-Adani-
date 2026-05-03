@@ -13,7 +13,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from src.chat import ConversationalRAG
-from src.chunker import chunk_pages
+from src.chunker import CHUNKER_VERSION, chunk_pdf
 from src.ingest import extract_pdf
 from src.retriever import HybridRetriever
 
@@ -31,7 +31,8 @@ st.caption("Hybrid retrieval (FAISS + BM25) · Gemini · grounded answers with c
 
 
 def _index_dir_for(pdf_path: Path) -> Path:
-    h = hashlib.sha1(pdf_path.resolve().as_posix().encode()).hexdigest()[:12]
+    key = f"{pdf_path.resolve().as_posix()}|{CHUNKER_VERSION}"
+    h = hashlib.sha1(key.encode()).hexdigest()[:12]
     return STORAGE / f"{pdf_path.stem}-{h}"
 
 
@@ -45,7 +46,7 @@ def build_retriever(pdf_bytes: bytes, name: str) -> HybridRetriever:
     if HybridRetriever.index_exists(idx_dir):
         return HybridRetriever.load(idx_dir)
     pages = extract_pdf(tmp)
-    chunks = chunk_pages(pages)
+    chunks = chunk_pdf(tmp, pages)
     r = HybridRetriever.build(chunks)
     r.save(idx_dir)
     return r
