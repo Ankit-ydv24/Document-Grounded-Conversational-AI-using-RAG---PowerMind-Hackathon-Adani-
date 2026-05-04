@@ -5,3 +5,7 @@ __pycache__/
 storage/
 .DS_Store
 .testing_files/
+venv
+package-lock.json
+.gitignore
+rag-chatbot/package-lock.json
