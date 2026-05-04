@@ -39,7 +39,7 @@ class Chunk:
 
 
 # Bump this when chunk construction changes so cached indexes rebuild.
-CHUNKER_VERSION = "opendataloader-pdf-json-v1"
+CHUNKER_VERSION = "opendataloader-pdf-json-v2"
 
 # Heuristic: ~4 chars/token. 900 chars ~= 220 tokens. Good for dense decks.
 DEFAULT_CHUNK_CHARS = 900
@@ -467,15 +467,49 @@ def _opendataloader_table_to_markdown(element: dict) -> str:
     if not matrix:
         return ""
 
-    header = matrix[0]
-    body = matrix[1:] if len(matrix) > 1 else []
+    # -----------------------------------------------------------------------
+    # Multi-row header detection (critical for financial statement tables).
+    # Financial PDFs commonly use TWO header rows:
+    #   Row 0: period group labels  e.g. "Quarter Ended" | "30-09-2025" | ...
+    #   Row 1: qualifiers           e.g. "" | "(Unaudited)" | "(Audited)" | ...
+    # When row 1 is NOT a data row (no numbers, all cells are qualifiers or
+    # empty) we merge it with row 0 to build a single unambiguous header.
+    # This ensures column labels like "Quarter Ended 30-09-2025 (Unaudited)"
+    # are correctly bound to every value in that column.
+    # -----------------------------------------------------------------------
+    header_rows = 1
+    if len(matrix) >= 2:
+        second_row = matrix[1]
+        # A row is a qualifier row if none of its cells contain digits.
+        has_digit = any(re.search(r"\d", cell) for cell in second_row)
+        # Also treat it as a sub-header if all non-empty cells look like
+        # annotations: parenthetical qualifiers, "Rs. in Crores", "Crores", etc.
+        all_qualifier = all(
+            not cell or bool(re.fullmatch(r"[\s()A-Za-z,.₹Rs%/\-]+", cell.strip()))
+            for cell in second_row
+        )
+        if not has_digit and all_qualifier:
+            header_rows = 2
+
+    if header_rows == 2:
+        row0, row1 = matrix[0], matrix[1]
+        merged_header = [
+            " ".join(filter(None, [row0[i].strip(), row1[i].strip()])) or f"Column {i + 1}"
+            for i in range(width)
+        ]
+        header = merged_header
+        body = matrix[2:]
+    else:
+        header = matrix[0]
+        body = matrix[1:]
+
     if not any(header):
         header = [f"Column {i + 1}" for i in range(width)]
 
-    lines = [
-        "| " + " | ".join(_escape_markdown_cell(cell) for cell in header) + " |",
-        "| " + " | ".join(["---"] * width) + " |",
-    ]
+    # Build a compact pipe-table where every column is unambiguously labeled.
+    header_line = "| " + " | ".join(_escape_markdown_cell(cell) for cell in header) + " |"
+    sep_line = "| " + " | ".join(["---"] * width) + " |"
+    lines = [header_line, sep_line]
     for row in body:
         lines.append("| " + " | ".join(_escape_markdown_cell(cell) for cell in row) + " |")
     return normalize_pdf_text("\n".join(lines))
@@ -486,15 +520,33 @@ def _escape_markdown_cell(text: str) -> str:
 
 
 def _split_table_markdown(text: str, max_chars: int) -> List[str]:
+    """Split a large markdown table into smaller pieces.
+
+    Each piece starts with the FULL header block (header row + separator),
+    which may now be a merged multi-row header.  We detect the separator line
+    (all `---` cells) and use everything up to and including it as the header
+    block so split pieces always carry the correct column labels.
+    """
     if len(text) <= max_chars:
         return [text]
     lines = text.splitlines()
     if len(lines) <= 4:
         return _pack([text], max_chars=max_chars, overlap=0)
-    header = lines[:2]
+
+    # Locate the separator line (| --- | --- | ...) to determine header block.
+    sep_idx = 1  # default: standard single-row header
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped[1:-1].split("|")]
+            if cells and all(re.fullmatch(r":?-{3,}:?", c) for c in cells if c):
+                sep_idx = idx
+                break
+
+    header = lines[: sep_idx + 1]  # everything through and including "---" row
     pieces: List[str] = []
     buf = header[:]
-    for line in lines[2:]:
+    for line in lines[sep_idx + 1 :]:
         candidate = "\n".join(buf + [line])
         if len(candidate) > max_chars and len(buf) > len(header):
             pieces.append("\n".join(buf))
@@ -550,15 +602,20 @@ def _append_image_chunks(
         if not cap:
             continue
         fname = (image_filenames or {}).get((page.page, img.index)) or img.filename
+        # If the vision model extracted a markdown table from a chart/graph,
+        # treat it as a table chunk so it flows through full table enrichment
+        # (row/column/value facts, structured relationships, surrounding context).
+        has_table = "|" in cap and "\n|" in cap
+        chunk_kind = "table" if has_table else "image"
         chunks.append(Chunk(
             chunk_id=cid,
             page=page.page,
             text=normalize_pdf_text(f"[Image on page {page.page}] {cap}"),
-            kind="image",
+            kind=chunk_kind,
             image_file=fname,
             doc_id=page.doc_id,
             section=page.section,
-            content_type="image",
+            content_type=chunk_kind,
         ))
         cid += 1
     return cid

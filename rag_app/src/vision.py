@@ -60,17 +60,27 @@ def is_meaningful_image(width: int, height: int, n_bytes: int) -> bool:
 # ---------------------------------------------------------------------------
 
 CAPTION_PROMPT = (
-    "You are a concise OCR + chart-reading assistant for a document QA system. "
-    "Look at this image extracted from a PDF page and describe its informational "
-    "content in 2-5 short sentences. Rules:\n"
-    "1. If it's a chart/graph: name the chart type, axes, units, the metrics shown, "
-    "  and copy any visible numbers/labels VERBATIM.\n"
-    "2. If it's a table: list rows and columns with their values.\n"
-    "3. If it's a diagram/flowchart: name the entities and the relationships.\n"
-    "4. If it's a photo or illustration: describe what is shown plainly.\n"
-    "5. If the image has no informational content (decorative banner, blank, "
-    "  watermark), reply with EXACTLY: SKIP\n"
-    "Do not invent data. Do not add commentary. Be specific."
+    "You are a precise data extraction system for financial document images.\n\n"
+    "Extract ALL data from this image into structured format.\n\n"
+    "Rules:\n"
+    "1. CHART/GRAPH: Extract EVERY visible data point into a markdown table.\n"
+    "   Output format:\n"
+    "   CHART TYPE: [bar/line/pie/waterfall/stacked bar/area/etc.]\n"
+    "   TITLE: [chart title if visible]\n\n"
+    "   | Category | Metric1 | Metric2 | ... |\n"
+    "   |----------|---------|---------|-----|\n"
+    "   | Label1   | value1  | value2  | ... |\n\n"
+    "   KEY TREND: [one sentence on the main trend]\n\n"
+    "   - Copy numbers EXACTLY as shown (include units: Cr, %, Rs, $, mn, bn)\n"
+    "   - Include ALL series/categories from the legend\n"
+    "   - If values are read from bar heights, state approximate values\n"
+    "   - Include axis labels and units\n\n"
+    "2. TABLE: Reproduce as a full markdown table preserving all rows/columns.\n"
+    "3. DIAGRAM/FLOWCHART: List entities and relationships as bullet points.\n"
+    "4. PHOTO/ILLUSTRATION: Describe what is shown in 1-2 sentences.\n"
+    "5. NO CONTENT (decorative banner, blank, watermark): Reply EXACTLY: SKIP\n\n"
+    "Do NOT invent data. Do NOT approximate when exact values are visible. "
+    "Be exhaustive — extract every number, label, and data point."
 )
 
 

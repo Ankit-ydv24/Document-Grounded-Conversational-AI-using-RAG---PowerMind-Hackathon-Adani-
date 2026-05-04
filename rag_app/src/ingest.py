@@ -13,6 +13,8 @@ from typing import List
 
 import fitz  # PyMuPDF
 
+from .table_reconstruct import is_financial_results_page, reconstruct_financial_table
+
 
 @dataclass
 class ImageRef:
@@ -53,7 +55,7 @@ _SECTION_RE = re.compile(r"^([A-Z][A-Za-z0-9&.,:/() \-]{4,90})$")
 
 
 def _clean(text: str) -> str:
-    text = text.replace(" ", " ")
+    text = text.replace("\u00a0", " ")
     text = _WS.sub(" ", text)
     text = _MULTI_NL.sub("\n\n", text)
     return text.strip()
@@ -99,8 +101,54 @@ def _guess_section(text: str, previous: str = "") -> str:
     return previous
 
 
+def _merge_multirow_header(rows: List[List[str]], max_header_rows: int = 3) -> tuple[List[str], List[List[str]]]:
+    """Detect and merge multi-row table headers into single compound column labels.
+
+    Financial statement tables commonly have 2-3 header rows:
+      Row 0: "Quarter Ended" | "Half Year Ended" | "Year Ended"  (group labels)
+      Row 1: "30-09-2025"    | "30-06-2025"      | "31-03-2025"  (period dates)
+      Row 2: "(Unaudited)"   | "(Unaudited)"     | "(Audited)"   (qualifiers)
+
+    A row is a header row when it has NO financial values (4+-digit numbers or
+    multi-decimal figures like '5,066.43' or '469.80').
+    Date strings ('30-09-2025') and qualifiers ('(Unaudited)') count as header text.
+    """
+    _FIN_NUM = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d{2,}")
+
+    def _is_header_row(row: List[str]) -> bool:
+        return not any(_FIN_NUM.search(cell) for cell in row if cell)
+
+    if not rows:
+        return [], []
+
+    header_row_count = 1
+    for i in range(1, min(max_header_rows, len(rows))):
+        if _is_header_row(rows[i]):
+            header_row_count = i + 1
+        else:
+            break
+
+    if header_row_count == 1:
+        return rows[0], rows[1:]
+
+    width = max(len(r) for r in rows[:header_row_count])
+    merged: List[str] = []
+    for col_idx in range(width):
+        parts = [
+            rows[r][col_idx]
+            for r in range(header_row_count)
+            if col_idx < len(rows[r]) and rows[r][col_idx]
+        ]
+        merged.append(" ".join(parts) if parts else f"Column {col_idx + 1}")
+    return merged, rows[header_row_count:]
+
+
 def _table_to_markdown(rows: List[List[str | None]]) -> str:
-    """Convert a PyMuPDF table (list of rows) into a compact markdown table."""
+    """Convert a PyMuPDF table (list of rows) into a compact markdown table.
+
+    Detects and merges multi-row headers so each column gets a compound label
+    like 'Quarter Ended 30-09-2025 (Unaudited)' rather than just 'Quarter Ended'.
+    """
     cleaned = [
         [(c or "").strip().replace("\n", " ") for c in row]
         for row in rows
@@ -110,10 +158,9 @@ def _table_to_markdown(rows: List[List[str | None]]) -> str:
         return ""
     width = max(len(r) for r in cleaned)
     cleaned = [r + [""] * (width - len(r)) for r in cleaned]
-    header = cleaned[0]
-    body = cleaned[1:] if len(cleaned) > 1 else []
+    header, body = _merge_multirow_header(cleaned)
     md = "| " + " | ".join(header) + " |\n"
-    md += "| " + " | ".join(["---"] * width) + " |\n"
+    md += "| " + " | ".join(["---"] * len(header)) + " |\n"
     for r in body:
         md += "| " + " | ".join(r) + " |\n"
     return md.strip()
@@ -179,6 +226,25 @@ def extract_pdf(pdf_path: str | Path, *, with_images: bool = True, doc_id: str =
                         tables.append(md)
             except Exception:
                 pass
+
+            # --- Bounding-box table reconstruction fallback ---
+            # Financial statement pages (P&L, Balance Sheet) often have
+            # complex multi-column layouts that neither OpenDataLoader nor
+            # PyMuPDF's find_tables() can detect.  When that happens the
+            # numbers end up as flat text and lose their row-column
+            # associations, producing wrong answers.  Use the spatial
+            # positions of text blocks to reconstruct the table.
+            if is_financial_results_page(text):
+                try:
+                    page_dict = page.get_text("dict", sort=True)
+                    reconstructed = reconstruct_financial_table(page_dict, text)
+                    if reconstructed and len(reconstructed) > 100:
+                        # Replace any garbled PyMuPDF tables with the
+                        # reconstructed one, which has correct column
+                        # alignment.
+                        tables = [reconstructed]
+                except Exception:
+                    pass  # keep whatever PyMuPDF found
 
             images = _extract_images(doc, page, i) if with_images else []
             pages.append(Page(

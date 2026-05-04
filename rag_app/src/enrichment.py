@@ -43,12 +43,22 @@ def _split_sentences(text: str) -> List[str]:
 
 
 def _parse_markdown_table(table: str) -> tuple[list[str], list[list[str]]]:
+    """Parse a pipe-delimited markdown table into (header, body).
+
+    Handles tables produced by the multi-row header merger in chunker.py:
+    - The separator line (| --- | ... |) is skipped.
+    - A second non-numeric header row (qualifier row like 'Unaudited') is
+      detected: if it contains no digits and all cells are text/empty it is
+      merged into the header instead of treated as a data row.  This mirrors
+      the same logic in _opendataloader_table_to_markdown so both paths agree.
+    """
     rows: List[List[str]] = []
     for line in table.splitlines():
         match = _PIPE_ROW_RE.match(line)
         if not match:
             continue
         cells = [cell.strip() for cell in match.group(1).split("|")]
+        # Drop separator rows (| --- | --- |)
         if cells and all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells):
             continue
         if any(cells):
@@ -57,7 +67,28 @@ def _parse_markdown_table(table: str) -> tuple[list[str], list[list[str]]]:
         return [], []
     width = max(len(row) for row in rows)
     rows = [row + [""] * (width - len(row)) for row in rows]
-    header, body = rows[0], rows[1:]
+
+    # Multi-row header merge: if row[1] has no digits and looks like
+    # qualifiers/annotations, merge it with row[0] to get full column labels.
+    if len(rows) >= 2:
+        second = rows[1]
+        has_digit = any(re.search(r"\d", cell) for cell in second)
+        all_qualifier = all(
+            not cell or bool(re.fullmatch(r"[\s()A-Za-z,.₹Rs%/\-]+", cell.strip()))
+            for cell in second
+        )
+        if not has_digit and all_qualifier:
+            row0, row1 = rows[0], rows[1]
+            merged = [
+                " ".join(filter(None, [row0[i].strip(), row1[i].strip()])) or f"Column {i + 1}"
+                for i in range(width)
+            ]
+            header = merged
+            body = rows[2:]
+        else:
+            header, body = rows[0], rows[1:]
+    else:
+        header, body = rows[0], rows[1:]
     return header, body
 
 
@@ -85,21 +116,75 @@ def extract_graph_interpretations(text: str, limit: int = 8) -> List[str]:
     )
 
 
-def extract_table_relationships(table: str, limit: int = 36) -> tuple[List[str], List[str]]:
-    """Extract row/column/value facts from a markdown table."""
+def extract_table_relationships(table: str, limit: int = 120) -> tuple[List[str], List[str]]:
+    """Extract row/column/value facts from a markdown table.
+
+    Generates unambiguous facts of the form:
+        "<row_label> | <column_period>: <value>"
+
+    The row_label is built from ALL leading columns that contain only text
+    (no digits).  The column period comes from the merged header of each value
+    column (after multi-row header merging in _parse_markdown_table).
+
+    This fixes the previous bug where values from one row (e.g. 'Other Income:
+    542.85') were attributed to a different row label (e.g. 'Finance cost')
+    because the label-column boundary was hardcoded to idx <= 1, ignoring
+    tables that have more leading label columns (Sr. No. + Particulars).
+    """
     header, body = _parse_markdown_table(table)
     relationships: List[str] = []
     metrics: List[str] = []
     if not header:
         return metrics, relationships
 
+    # Determine the label/value column boundary.
+    # Strategy: header columns whose text contains no digits are label columns
+    # (e.g. "Sr. No.", "Particulars"). The first header column that contains a
+    # digit (a date like "30-09-2025") is the first value column.
+    # This is more robust than scanning body rows, where Sr.No. cells ('1','2d')
+    # would incorrectly be detected as numbers.
+    first_value_col: int = len(header)
+    for idx, h in enumerate(header):
+        if _has_number(h):
+            first_value_col = idx
+            break
+
+    # If no header column had a number (plain text headers), fall back to body
+    # row scanning to find the first column that has numeric data.
+    if first_value_col == len(header):
+        for row in body:
+            for idx, cell in enumerate(row):
+                if cell and _has_number(cell):
+                    first_value_col = min(first_value_col, idx)
+                    break
+
+    # Guard: if every column is a label (no value column found), default to
+    # treating column 0 as the sole label and the rest as values.
+    if first_value_col >= len(header):
+        first_value_col = max(1, len(header) - 1)
+    # Guard: at least one value column must exist.
+    if first_value_col == 0:
+        first_value_col = 1
+
     for row in body:
-        row_labels = [cell for idx, cell in enumerate(row) if cell and not _has_number(cell) and idx <= 1]
-        row_label = " / ".join(row_labels) or (row[0] if row else "row")
-        for idx, cell in enumerate(row):
+        # Build row label from all leading non-numeric columns.
+        label_parts = [
+            row[i].strip()
+            for i in range(min(first_value_col, len(row)))
+            if row[i].strip()
+        ]
+        row_label = " / ".join(label_parts) or (row[0].strip() if row else "row")
+
+        # Emit one fact per value column, with bounds-safe header lookup.
+        for idx in range(first_value_col, len(row)):
+            cell = row[idx].strip() if idx < len(row) else ""
             if not cell or not _has_number(cell):
                 continue
-            col_label = header[idx] if idx < len(header) and header[idx] else f"column {idx + 1}"
+            col_label = (
+                header[idx].strip()
+                if idx < len(header) and header[idx].strip()
+                else f"column {idx + 1}"
+            )
             fact = f"{row_label} | {col_label}: {cell}"
             relationships.append(fact)
             metrics.append(f"{col_label}: {cell} ({row_label})")

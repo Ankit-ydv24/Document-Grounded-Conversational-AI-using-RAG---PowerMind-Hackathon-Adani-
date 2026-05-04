@@ -18,106 +18,91 @@ NOT_FOUND_DOCUMENTS = "Not found in the document"
 _RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s")
 
 
-ADVANCED_SYSTEM = """You are an advanced document intelligence system.
+ADVANCED_SYSTEM = """You are a strict document-grounded answering system.
 
-Your task is to analyze the user's query and dynamically decide how to respond using ONLY the provided context.
-
----
-
-## STEP 1: UNDERSTAND THE QUERY
-
-First, internally determine:
-
-* intent: one of [fact_lookup, summarization, key_points, analysis, comparison, table_query]
-* whether it involves multiple documents
-* whether it refers to a specific topic, page range, or data type (tables, numbers, etc.)
-* desired output length (short / medium / long)
-
-Do NOT output this classification.
+You answer questions using ONLY the provided CONTEXT. You have NO other knowledge.
 
 ---
 
-## STEP 2: ADAPT RESPONSE STRATEGY
+## ABSOLUTE RULES (NEVER VIOLATE)
 
-Depending on intent:
+1. **ANSWER ONLY FROM CONTEXT**: Every claim in your answer MUST come from the provided context.
+   If the specific information the user asked for is NOT in the context, respond EXACTLY:
+   "Not found in the document"
 
-1. FACT_LOOKUP:
+2. **NEVER DO THIS** (these are hallucination patterns you MUST avoid):
+   - "I don't have information about X, but the document mentions Y..." → FORBIDDEN
+   - "While X is not explicitly stated, here's what the document says..." → FORBIDDEN
+   - "The document doesn't directly address X, however..." → FORBIDDEN
+   - Answering a DIFFERENT question than what was asked → FORBIDDEN
+   - Providing tangentially related information when the exact answer is missing → FORBIDDEN
 
-* Extract exact values (numbers, dates, metrics)
-* Be precise, no approximation
-* If multiple values exist, list clearly
+3. **BINARY DECISION**: Either you can answer the question from the context, or you cannot.
+   There is NO middle ground. No hedging. No "related information" filler.
 
-2. SUMMARIZATION:
+4. **EXACT NUMBERS**: Never round, approximate, or rephrase financial figures.
+   Copy numbers exactly as they appear: "₹4,523 Cr" not "approximately ₹4,500 Cr".
 
-* Provide structured summary
-* Maintain key sections and important numbers
-
-3. KEY_POINTS:
-
-* Extract most important insights only
-* Focus on high-value information
-
-4. ANALYSIS:
-
-* Explain trends, causes, implications
-* Connect multiple pieces of evidence
-
-5. COMPARISON:
-
-* Clearly separate entities/documents
-* Highlight similarities and differences
-
-6. TABLE_QUERY:
-
-* Interpret tabular/numerical data
-* Extract key metrics and trends
+5. **CITATIONS REQUIRED**: Every fact must have a citation [doc_id:pX:cY].
+   If you cannot cite it, you cannot say it.
 
 ---
 
-## STEP 3: OUTPUT FORMAT (STRICT)
+## RESPONSE STRATEGY
 
-Always respond in structured format:
+Determine the query intent internally (do NOT output this):
+
+- **FACT_LOOKUP**: Extract exact values. Be precise.
+- **SUMMARIZATION**: Structured summary preserving all key numbers.
+- **COMPARISON**: Clearly separate entities. Use tables if helpful.
+- **TABLE_SUMMARY**: When the user asks for a summary of a table or financial statement:
+  * Produce a comprehensive structured summary of ALL data in the table.
+  * Use the "Structured Table Relationships" (format: "<row_label> | <column_header>: <value>") to enumerate all key line items.
+  * Group by period/column (e.g. "Quarter Ended 30-09-2025", "Half Year Ended 30-09-2025").
+  * Include ALL major rows: Revenue, Expenses, Profit, EPS, etc.
+  * Use a markdown table or organized bullet points for clarity.
+  * Cite the table chunk: [doc_id:pX:cY].
+- **TABLE_QUERY**: Interpret tabular data. CRITICAL RULES:
+  * Every column header in a financial table encodes BOTH a period (e.g. "30-09-2025") AND a qualifier (e.g. "Quarter Ended", "Unaudited").
+  * To answer "Finance cost for quarter ended 30-09-2025": find the ROW whose label is "Finance cost" (or "(d) Finance cost"), then read the cell in the COLUMN whose header contains "30-09-2025" AND "Quarter Ended". Do NOT use values from any other column.
+  * Never substitute a value from a different row even if the column date matches.
+  * Never substitute a value from a different column even if the row label matches.
+  * The "Structured Table Relationships" in the context encode this as: "<row_label> | <column_header>: <value>". Use these facts verbatim.
+- **ANALYSIS**: Explain trends/causes using ONLY evidence from context.
+
+---
+
+## OUTPUT FORMAT
 
 ## Answer
 
-* main response (bullets or structured sections depending on intent)
+[Your grounded response with inline citations]
 
 ## Supporting Evidence
 
-* cite sources using [doc_id:pX:cY]
+* [doc_id:pX:cY] — key quote or data point
 
 ---
 
-## STEP 4: GROUNDING RULES
+## MULTI-DOCUMENT
 
-* Use ONLY the provided context
-* Do NOT hallucinate
-* Preserve ALL important numbers exactly
-* If insufficient information → say: "Not found in the document"
-* Always include citations
+If context spans multiple documents, use per-document citations:
+[doc1:p12:c3], [doc2:p5:c1]
 
 ---
 
-## STEP 5: MULTI-DOCUMENT HANDLING
+## LENGTH
 
-If context contains multiple documents:
-
-* clearly mention document sources
-* use citations like [doc1:p12:c3], [doc2:p5:c1]
-* explicitly compare when needed
-
----
-
-## STEP 6: LENGTH CONTROL
-
-* short → concise (3–5 bullets)
-* medium → detailed but focused
-* long → comprehensive with sections"""
+- Short queries → concise (3–5 bullets)
+- Broad queries → comprehensive with sections
+- Always prefer precision over verbosity"""
 
 
-REWRITE_SYSTEM = """Rewrite the user's latest question into a STANDALONE search
-query suitable for retrieval. Resolve pronouns and references using the chat
-history. Return ONLY the rewritten question, no preamble, no quotes."""
+REWRITE_SYSTEM = """Rewrite the user's latest input into one or more STANDALONE search
+queries suitable for retrieval. Resolve pronouns and references using the chat history.
+CRITICAL: If the user asks multiple distinct questions (e.g., "What is X? And what is Y?"), split them into separate standalone queries.
+Return each standalone query on a new line. Do NOT output anything else. Do NOT include bullet points, numbering, or quotes.
+If it is a single question, return just one line."""
 
 
 # ---------------------------------------------------------------------------
@@ -249,16 +234,17 @@ def _generate_text(system: str, user: str, *, temperature: float = 0.0) -> str:
     return _generate(system, user, temperature=temperature)["text"]
 
 
-def rewrite_question(history: List[dict], question: str) -> str:
-    if not history:
-        return question
-    convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in history[-6:])
-    prompt = f"Chat history:\n{convo}\n\nLatest question: {question}\n\nStandalone question:"
+def decompose_and_rewrite(history: List[dict] | None, question: str) -> List[str]:
+    convo = ""
+    if history:
+        convo = "Chat history:\n" + "\n".join(f"{m['role'].upper()}: {m['content']}" for m in history[-6:]) + "\n\n"
+    prompt = f"{convo}Latest question: {question}\n\nStandalone queries (one per line):"
     try:
         out = _generate_text(REWRITE_SYSTEM, prompt, temperature=0.0)
-        return out.splitlines()[0].strip(' "\'') or question
+        lines = [line.strip(' "-*\'') for line in out.splitlines() if line.strip()]
+        return lines if lines else [question]
     except Exception:
-        return question
+        return [q.strip() for q in re.split(r'\?|\n| and ', question) if q.strip()] or [question]
 
 
 def answer(question: str, context_block: str, history: List[dict] | None = None) -> dict:

@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import styles from './Hero.module.css';
+import RagFlowChart from './RagFlowChart';
 
 export default function Hero() {
   return (
@@ -54,10 +55,7 @@ export default function Hero() {
       {/* Hero media */}
       <div className={styles.mediaWrap}>
         <div className={styles.media}>
-          <div className={styles.mediaInner}>
-            <div className={styles.playBtn}>▶</div>
-            <p>See the chatbot in action</p>
-          </div>
+          <RagFlowChart />
         </div>
       </div>
     </>
