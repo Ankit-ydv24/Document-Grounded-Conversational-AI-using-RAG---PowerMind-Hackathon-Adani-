@@ -28,6 +28,10 @@ MIN_SPARSE_SCORE = 0.60
 # context windows and reduces noise that causes hallucination.
 MAX_CONTEXT_CHARS = 12000
 
+# Higher budget for table-centric queries — a single financial statement table
+# can be 20K+ chars with all its structured relationships.
+MAX_TABLE_CONTEXT_CHARS = 24000
+
 _COMPARISON_RE = re.compile(
     r"\b(compare|comparison|versus|vs\.?|difference|different|similar|similarities|"
     r"across documents|between documents|which document|higher|lower|more than|less than)\b",
@@ -41,6 +45,12 @@ _SUMMARY_RE = re.compile(
 _BROAD_RE = re.compile(r"\b(all|every|list|outline|explain|summarize|summarise|overview|compare)\b", re.IGNORECASE)
 _DOC_LEVEL_RE = re.compile(
     r"\b(document|file|pdf|report|deck|overall|entire|full|complete|executive|overview)\b",
+    re.IGNORECASE,
+)
+_PAGE_NUM_RE = re.compile(r"page\s*(?:number\s*)?(?:no\.?\s*)?(\d+)", re.IGNORECASE)
+_TABLE_SUMMARY_RE = re.compile(
+    r"\b(?:summary|summarize|summarise|overview)\b.*\b(?:table|statement|balance\s*sheet|p\s*[&]\s*l|profit\s*and\s*loss)\b"
+    r"|\b(?:table|statement|balance\s*sheet)\b.*\b(?:summary|summarize|summarise|overview)\b",
     re.IGNORECASE,
 )
 _CITATION_RE = re.compile(r"\[[^\]\s]+:p\d+:c\d+\]")
@@ -144,6 +154,74 @@ def format_hierarchical_context(hits: List[Hit], max_total_chars: int = MAX_CONT
     return "\n\n---\n\n".join(parts)
 
 
+def _format_table_priority_context(
+    hits: List[Hit], max_total_chars: int = MAX_TABLE_CONTEXT_CHARS,
+) -> str:
+    """Format context giving table chunks the lion's share of the budget.
+
+    A single financial statement table chunk can be 20K+ chars because it
+    includes all structured row/column/value relationships.  The default
+    even-split budget truncates these to ~1.5K, destroying the data the LLM
+    needs to summarize.  This formatter:
+      1. Gives each table chunk up to 80% of the total budget.
+      2. Fills remaining budget with non-table hits.
+    """
+    if not hits:
+        return ""
+
+    table_hits = [h for h in hits if h.chunk.kind == "table"]
+    other_hits = [h for h in hits if h.chunk.kind != "table"]
+
+    parts: List[str] = []
+    total = 0
+    table_budget = int(max_total_chars * 0.80)
+
+    # --- Table chunks first (full or nearly-full text) ---
+    for hit in table_hits:
+        chunk = hit.chunk
+        snippet = chunk.text
+        if len(snippet) > table_budget:
+            snippet = snippet[:table_budget].rstrip() + " ..."
+        metadata = [
+            chunk.citation,
+            f"Document: {chunk.doc_id or 'unknown'}",
+            f"Page: {chunk.page}",
+            f"Content Type: {chunk.content_type or chunk.kind}",
+        ]
+        if chunk.section:
+            metadata.append(f"Section: {chunk.section}")
+        block = "\n".join(metadata) + "\n\n" + snippet
+        if total + len(block) > max_total_chars and parts:
+            break
+        parts.append(block)
+        total += len(block)
+
+    # --- Remaining budget for non-table context ---
+    remaining = max_total_chars - total
+    if remaining > 400 and other_hits:
+        per_other = max(400, remaining // len(other_hits))
+        for hit in other_hits:
+            chunk = hit.chunk
+            snippet = chunk.text
+            if len(snippet) > per_other:
+                snippet = snippet[:per_other].rstrip() + " ..."
+            metadata = [
+                chunk.citation,
+                f"Document: {chunk.doc_id or 'unknown'}",
+                f"Page: {chunk.page}",
+                f"Content Type: {chunk.content_type or chunk.kind}",
+            ]
+            if chunk.section:
+                metadata.append(f"Section: {chunk.section}")
+            block = "\n".join(metadata) + "\n\n" + snippet
+            if total + len(block) > max_total_chars and parts:
+                break
+            parts.append(block)
+            total += len(block)
+
+    return "\n\n---\n\n".join(parts)
+
+
 class DocumentIntelligenceRAG:
     def __init__(self, retriever: MultiDocumentRetriever, top_k: int = 10):
         self.retriever = retriever
@@ -174,6 +252,30 @@ class DocumentIntelligenceRAG:
         rewritten = " | ".join(sub_queries)
         intent = route_query(rewritten)
 
+        # --- Determine summary level from BOTH original and rewritten ---
+        # The LLM rewriter often strips structural cues like "page number 19"
+        # or "table STATEMENT OF...", so we check both and take the first match.
+        summary_level = (
+            qwen_summarizer.needs_summary(question)
+            or qwen_summarizer.needs_summary(rewritten)
+        )
+
+        # --- Page-number summary: direct lookup (bypass embedding search) ---
+        # Embedding search CANNOT reliably resolve "page 19" to page-19 content
+        # because the query is semantically vague.  Instead we directly pull
+        # all chunks from that page number + the pre-computed page summary.
+        page_nums_from_q = _PAGE_NUM_RE.findall(question) or _PAGE_NUM_RE.findall(rewritten)
+        if summary_level == "page" and page_nums_from_q:
+            target_pages = {int(p) for p in page_nums_from_q}
+            direct_hits = self._direct_page_lookup(target_pages, scoped_retriever)
+            if direct_hits:
+                answer, usage = self._handle_summary_query(
+                    rewritten, intent, direct_hits, "page",
+                )
+                refused = answer.strip() == llm.NOT_FOUND_DOCUMENTS
+                return self._record(question, rewritten, answer, intent, direct_hits, usage, refused)
+
+        # --- Standard retrieval ---
         all_hits: dict[str, Hit] = {}
         for sub_q in sub_queries:
             search_q = expand_fiscal_terms(sub_q)
@@ -193,8 +295,7 @@ class DocumentIntelligenceRAG:
             answer = llm.NOT_FOUND_DOCUMENTS
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         else:
-            # --- Qwen summary pipeline ---
-            summary_level = qwen_summarizer.needs_summary(rewritten)
+            # --- Qwen summary pipeline (for non-page-number summary queries) ---
             if summary_level in ("page", "document"):
                 answer, usage = self._handle_summary_query(
                     rewritten, intent, hits, summary_level,
@@ -202,7 +303,14 @@ class DocumentIntelligenceRAG:
                 refused = answer.strip() == llm.NOT_FOUND_DOCUMENTS
                 return self._record(question, rewritten, answer, intent, hits, usage, refused)
 
-            context = format_hierarchical_context(hits)
+            # --- Table summary: use table-priority context formatting ---
+            is_table_summary = bool(
+                _TABLE_SUMMARY_RE.search(question) or _TABLE_SUMMARY_RE.search(rewritten)
+            )
+            if is_table_summary:
+                context = _format_table_priority_context(hits)
+            else:
+                context = format_hierarchical_context(hits)
 
             # Pre-summarize context via Qwen for analytical/complex queries.
             # NOTE: We return ONLY the condensed version (not summary + full
@@ -249,7 +357,7 @@ class DocumentIntelligenceRAG:
 
         # --- Build cache key ---
         if level == "page":
-            page_nums = re.findall(r'page\s*(\d+)', question, re.I)
+            page_nums = re.findall(r'page\s*(?:number\s*)?(\d+)', question, re.I)
             page_key = ",".join(sorted(page_nums)) or ",".join(str(h.chunk.page) for h in hits[:3])
         else:
             page_key = "doc"
@@ -369,7 +477,7 @@ class DocumentIntelligenceRAG:
         """Generate a summary via Qwen API. Returns None if Qwen is unavailable."""
         try:
             if level == "page":
-                page_nums = re.findall(r'page\s*(\d+)', question, re.I)
+                page_nums = re.findall(r'page\s*(?:number\s*)?(\d+)', question, re.I)
                 page_text = "\n\n".join(
                     f"--- Page {h.chunk.page} ---\n{h.chunk.text}"
                     for h in hits
@@ -405,6 +513,37 @@ class DocumentIntelligenceRAG:
             return compressed
         except Exception:
             return context
+
+    def _direct_page_lookup(
+        self,
+        target_pages: set[int],
+        retriever: MultiDocumentRetriever,
+    ) -> List[Hit]:
+        """Directly retrieve all chunks belonging to specific page numbers.
+
+        This bypasses embedding-based search entirely, which is critical for
+        queries like "page number 19 summary" where the query has no semantic
+        overlap with the page content.  We scan the chunk-level and page-level
+        indexes for exact page-number matches.
+        """
+        hits: List[Hit] = []
+        for hr in retriever.retrievers.values():
+            # Chunk-level index: all raw chunks from those pages
+            for chunk in hr.chunk_index.chunks:
+                if chunk.page in target_pages:
+                    hits.append(Hit(
+                        chunk=chunk, score=1.0,
+                        dense_score=1.0, sparse_score=1.0,
+                    ))
+            # Page-level index: pre-computed page summaries
+            if hr.page_index:
+                for chunk in hr.page_index.chunks:
+                    if chunk.page in target_pages:
+                        hits.append(Hit(
+                            chunk=chunk, score=1.0,
+                            dense_score=1.0, sparse_score=1.0,
+                        ))
+        return hits
 
     def _retrieve(self, query: str, intent: str, retriever: MultiDocumentRetriever) -> List[Hit]:
         k = self._effective_top_k(query, intent)

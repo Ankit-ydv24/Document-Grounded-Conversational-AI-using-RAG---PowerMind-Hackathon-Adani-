@@ -55,6 +55,13 @@ Determine the query intent internally (do NOT output this):
 - **FACT_LOOKUP**: Extract exact values. Be precise.
 - **SUMMARIZATION**: Structured summary preserving all key numbers.
 - **COMPARISON**: Clearly separate entities. Use tables if helpful.
+- **TABLE_SUMMARY**: When the user asks for a summary of a table or financial statement:
+  * Produce a comprehensive structured summary of ALL data in the table.
+  * Use the "Structured Table Relationships" (format: "<row_label> | <column_header>: <value>") to enumerate all key line items.
+  * Group by period/column (e.g. "Quarter Ended 30-09-2025", "Half Year Ended 30-09-2025").
+  * Include ALL major rows: Revenue, Expenses, Profit, EPS, etc.
+  * Use a markdown table or organized bullet points for clarity.
+  * Cite the table chunk: [doc_id:pX:cY].
 - **TABLE_QUERY**: Interpret tabular data. CRITICAL RULES:
   * Every column header in a financial table encodes BOTH a period (e.g. "30-09-2025") AND a qualifier (e.g. "Quarter Ended", "Unaudited").
   * To answer "Finance cost for quarter ended 30-09-2025": find the ROW whose label is "Finance cost" (or "(d) Finance cost"), then read the cell in the COLUMN whose header contains "30-09-2025" AND "Quarter Ended". Do NOT use values from any other column.

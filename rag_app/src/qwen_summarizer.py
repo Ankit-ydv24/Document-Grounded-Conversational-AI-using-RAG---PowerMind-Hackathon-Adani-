@@ -42,9 +42,9 @@ def is_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 _PAGE_SUMMARY_RE = re.compile(
-    r"\b(summarize\s+page|summary\s+of\s+page|page\s+\d+\s+summary|"
+    r"\b(summarize\s+page|summary\s+of\s+page|page\s+(?:number\s+)?\d+\s+(?:summary|overview)|"
     r"what\s+is\s+on\s+page|key\s+points?\s+(?:from|on|of)\s+page|"
-    r"explain\s+page|describe\s+page)\b",
+    r"explain\s+page|describe\s+page|summary\s+(?:for|of)\s+page\s+(?:number\s+)?\d+)\b",
     re.IGNORECASE,
 )
 _DOC_SUMMARY_RE = re.compile(
@@ -65,7 +65,8 @@ _TOPIC_SPECIFIC_RE = re.compile(
     r"dividend|equity|asset|liability|tax|depreciation|amortization|"
     r"operating|capital|interest|expense|salary|employee|workforce|"
     r"passenger|cargo|traffic|toll|tariff|regulation|"
-    r"acquisition|merger|subsidiary|joint\s+venture|partnership)\b",
+    r"acquisition|merger|subsidiary|joint\s+venture|partnership|"
+    r"table|chart|graph|statement|balance\s+sheet|p&l|pnl|profit\s+and\s+loss)\b",
     re.IGNORECASE,
 )
 
