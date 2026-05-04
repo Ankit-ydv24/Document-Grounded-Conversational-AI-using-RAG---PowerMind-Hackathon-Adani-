@@ -27,8 +27,6 @@ type InfoMeta = {
     llm_backend: string;
     llm_model: string;
     embed_backend: string;
-    embed_model: string;
-    rerank_backend: string;
     rerank_enabled: boolean;
 };
 
@@ -38,7 +36,6 @@ type SuggestionPayload = {
 
 type ChatHit = {
     citation: string;
-    page: number;
     chunk_id: number;
     kind: string;
     text: string;
@@ -69,6 +66,16 @@ type Message = {
     feedback?: 'up' | 'down' | null;
 };
 
+type ChatSession = {
+    id: string;
+    title: string;
+    createdAt: number;
+    updatedAt: number;
+    messages: Message[];
+};
+
+type ChatSessionMap = Record<string, ChatSession[]>;
+
 const DEFAULT_SUGGESTIONS = [
     'What are the key highlights in this document?',
     'Summarize the main points with citations.',
@@ -77,6 +84,7 @@ const DEFAULT_SUGGESTIONS = [
 ];
 
 const ACTIVE_DOC_HINT = 'Use the selector below to switch documents or upload a new PDF.';
+const CHAT_HISTORY_STORAGE_KEY = 'rag-chat-history-v1';
 
 function formatNumber(value: number) {
     return new Intl.NumberFormat('en-US').format(value);
@@ -139,6 +147,48 @@ function extractAnswerSection(content: string) {
     return content.trim();
 }
 
+function formatSessionTime(timestamp: number) {
+    return new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+    }).format(new Date(timestamp));
+}
+
+function summarizeChatTitle(messages: Message[], fallbackIndex: number) {
+    const firstUserMessage = messages.find((message) => message.role === 'user');
+    if (!firstUserMessage?.content) {
+        return `Chat ${fallbackIndex + 1}`;
+    }
+
+    const compact = firstUserMessage.content.replace(/\s+/g, ' ').trim();
+    return compact.length > 34 ? `${compact.slice(0, 31)}...` : compact;
+}
+
+function cloneChatMessages(messages: Message[]) {
+    return messages.map((message) => ({ ...message }));
+}
+
+function readChatSessions() {
+    if (typeof window === 'undefined') {
+        return {} as ChatSessionMap;
+    }
+
+    try {
+        const raw = window.localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
+        return raw ? (JSON.parse(raw) as ChatSessionMap) : {};
+    } catch {
+        return {} as ChatSessionMap;
+    }
+}
+
+function writeChatSessions(sessions: ChatSessionMap) {
+    if (typeof window === 'undefined') {
+        return;
+    }
+
+    window.localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(sessions));
+}
+
 export default function DemoPage() {
     const router = useRouter();
     const { currentUser, ready } = useAuth();
@@ -155,6 +205,10 @@ export default function DemoPage() {
     const [feedbackError, setFeedbackError] = useState('');
     const [statusMessage, setStatusMessage] = useState('');
     const [selectedCitation, setSelectedCitation] = useState<ChatHit | null>(null);
+    const [leftCollapsed, setLeftCollapsed] = useState(false);
+    const [rightCollapsed, setRightCollapsed] = useState(false);
+    const [chatSessionsByDoc, setChatSessionsByDoc] = useState<ChatSessionMap>({});
+    const [activeChatId, setActiveChatId] = useState<string | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -162,6 +216,61 @@ export default function DemoPage() {
         () => documents.find((document) => document.id === selectedDocId) ?? null,
         [documents, selectedDocId],
     );
+
+    const selectedDocSessions = useMemo(
+        () => (selectedDocId ? chatSessionsByDoc[selectedDocId] ?? [] : []),
+        [chatSessionsByDoc, selectedDocId],
+    );
+
+    const activeChatSession = useMemo(
+        () => selectedDocSessions.find((session) => session.id === activeChatId) ?? null,
+        [activeChatId, selectedDocSessions],
+    );
+
+    const persistCurrentChat = (docId: string, sessionId: string, nextMessages: Message[]) => {
+        if (!nextMessages.some((message) => message.role === 'user' || (message.role === 'assistant' && !message.loading))) {
+            return;
+        }
+
+        setChatSessionsByDoc((currentSessions) => {
+            const docSessions = currentSessions[docId] ?? [];
+            const existingSession = docSessions.find((session) => session.id === sessionId);
+            const updatedSession: ChatSession = {
+                id: sessionId,
+                title: existingSession?.title ?? summarizeChatTitle(nextMessages, docSessions.length),
+                createdAt: existingSession?.createdAt ?? Date.now(),
+                updatedAt: Date.now(),
+                messages: cloneChatMessages(nextMessages),
+            };
+
+            const nextDocSessions = existingSession
+                ? docSessions.map((session) => (session.id === sessionId ? updatedSession : session))
+                : [updatedSession, ...docSessions];
+
+            return {
+                ...currentSessions,
+                [docId]: nextDocSessions,
+            };
+        });
+    };
+
+    const loadChatSession = (sessionId: string) => {
+        if (!selectedDocId) {
+            return;
+        }
+
+        const session = selectedDocSessions.find((entry) => entry.id === sessionId);
+        if (!session) {
+            return;
+        }
+
+        setActiveChatId(session.id);
+        setMessages(cloneChatMessages(session.messages));
+        setDraft('');
+        setError('');
+        setFeedbackError('');
+        setStatusMessage(`Loaded ${session.title}.`);
+    };
 
     useEffect(() => {
         if (!ready) {
@@ -172,6 +281,22 @@ export default function DemoPage() {
             router.replace('/login?returnTo=/demo');
         }
     }, [currentUser, ready, router]);
+
+    useEffect(() => {
+        if (!ready || !currentUser) {
+            return;
+        }
+
+        setChatSessionsByDoc(readChatSessions());
+    }, [currentUser, ready]);
+
+    useEffect(() => {
+        if (!ready || !currentUser) {
+            return;
+        }
+
+        writeChatSessions(chatSessionsByDoc);
+    }, [chatSessionsByDoc, currentUser, ready]);
 
     useEffect(() => {
         if (!ready || !currentUser) {
@@ -301,8 +426,17 @@ export default function DemoPage() {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }, [messages]);
 
+    useEffect(() => {
+        if (!selectedDocId || !activeChatId) {
+            return;
+        }
+
+        persistCurrentChat(selectedDocId, activeChatId, messages);
+    }, [activeChatId, messages, selectedDocId]);
+
     const selectDocument = (documentId: string) => {
         setSelectedDocId(documentId);
+        setActiveChatId(null);
         setMessages([]);
         setDraft('');
         setSuggestions(DEFAULT_SUGGESTIONS);
@@ -366,6 +500,16 @@ export default function DemoPage() {
                 throw new Error(await response.text());
             }
 
+            setChatSessionsByDoc((currentSessions) => {
+                if (!currentSessions[documentId]) {
+                    return currentSessions;
+                }
+
+                const nextSessions = { ...currentSessions };
+                delete nextSessions[documentId];
+                return nextSessions;
+            });
+
             const nextDocuments = await refreshDocuments();
             if (selectedDocId === documentId) {
                 const fallbackDocument = nextDocuments.find((document) => document.id !== documentId) ?? null;
@@ -373,6 +517,7 @@ export default function DemoPage() {
                     selectDocument(fallbackDocument.id);
                 } else {
                     setSelectedDocId(null);
+                    setActiveChatId(null);
                     setMessages([]);
                     setDraft('');
                     setSuggestions(DEFAULT_SUGGESTIONS);
@@ -389,6 +534,7 @@ export default function DemoPage() {
     };
 
     const resetConversation = () => {
+        setActiveChatId(null);
         setMessages([]);
         setDraft('');
         setSuggestions(DEFAULT_SUGGESTIONS);
@@ -403,6 +549,11 @@ export default function DemoPage() {
         const question = (questionOverride ?? draft).trim();
         if (!question) {
             return;
+        }
+
+        const sessionId = activeChatId ?? createMessageId();
+        if (!activeChatId) {
+            setActiveChatId(sessionId);
         }
 
         const userMessageId = createMessageId();
@@ -644,6 +795,14 @@ export default function DemoPage() {
         return null;
     }
 
+    const workspaceClasses = [
+        styles.workspace,
+        leftCollapsed ? styles.workspaceLeftCollapsed : '',
+        rightCollapsed ? styles.workspaceRightCollapsed : '',
+    ]
+        .filter(Boolean)
+        .join(' ');
+
     return (
         <>
             <Navbar />
@@ -677,156 +836,179 @@ export default function DemoPage() {
                     {feedbackError ? <div className={styles.errorBox}>{feedbackError}</div> : null}
                     {statusMessage ? <div className={styles.pill}>{statusMessage}</div> : null}
 
-                    <section className={styles.workspace}>
-                        <div className={styles.column}>
-                            <article className={styles.card}>
-                                <div className={styles.cardHeader}>
-                                    <div>
-                                        <div className={styles.cardTitle}>Document intake</div>
-                                    </div>
-                                    <button className={styles.uploadButton} type="button" onClick={() => fileInputRef.current?.click()}>
-                                        {uploading ? 'Uploading...' : 'Upload PDF'}
-                                    </button>
-                                </div>
-
-                                <div className={styles.cardBody}>
-                                    <div className={styles.uploadArea}>
-                                        <p className={styles.uploadHint}>
-                                            Add a PDF to index it in the same backend used by the demo UI. Large files will take a moment to move from pending to ready.
-                                        </p>
-                                        <input
-                                            ref={fileInputRef}
-                                            type="file"
-                                            accept="application/pdf"
-                                            hidden
-                                            onChange={handleUpload}
-                                        />
-
-                                        <div className={styles.statsRow}>
-                                            <div className={styles.stat}>
-                                                <span className={styles.statValue}>{formatNumber(documents.length)}</span>
-                                                <span className={styles.statLabel}>Documents indexed</span>
-                                            </div>
-                                            <div className={styles.stat}>
-                                                <span className={styles.statValue}>{selectedDoc ? formatNumber(selectedDoc.pages) : '0'}</span>
-                                                <span className={styles.statLabel}>Pages in focus</span>
-                                            </div>
-                                            <div className={styles.stat}>
-                                                <span className={styles.statValue}>{selectedDoc ? formatNumber(selectedDoc.chunks) : '0'}</span>
-                                                <span className={styles.statLabel}>Chunks available</span>
-                                            </div>
+                    <section className={workspaceClasses}>
+                        {leftCollapsed ? (
+                            <aside className={styles.collapsedRail}>
+                                <button
+                                    type="button"
+                                    className={styles.panelRailButton}
+                                    onClick={() => setLeftCollapsed(false)}
+                                    aria-label="Show document panel"
+                                >
+                                    Show docs
+                                </button>
+                            </aside>
+                        ) : (
+                            <div className={styles.column}>
+                                <article className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <div className={styles.cardTitle}>Document intake</div>
                                         </div>
-                                    </div>
-                                </div>
-                            </article>
-
-                            <article className={styles.card}>
-                                <div className={styles.cardHeader}>
-                                    <div className={styles.cardTitle}>Indexed documents</div>
-                                    <span className={styles.miniChip}>{selectedDoc ? 'Active' : 'No document selected'}</span>
-                                </div>
-
-                                <div className={styles.cardBody}>
-                                    <div className={styles.docList}>
-                                        {documents.length === 0 ? (
-                                            <div className={styles.emptyState}>
-                                                <strong>No PDFs uploaded yet.</strong>
-                                                <span>Upload one to unlock grounded questions, citations, and the live PDF link.</span>
-                                            </div>
-                                        ) : null}
-
-                                        {documents.map((document) => (
-                                            <div
-                                                key={document.id}
-                                                className={`${styles.docItem} ${selectedDocId === document.id ? styles.docItemActive : ''}`}
-                                                role="button"
-                                                tabIndex={0}
-                                                onClick={() => selectDocument(document.id)}
-                                                onKeyDown={(event) => {
-                                                    if (event.key === 'Enter' || event.key === ' ') {
-                                                        event.preventDefault();
-                                                        selectDocument(document.id);
-                                                    }
-                                                }}
+                                        <div className={styles.headerActions}>
+                                            <button className={styles.uploadButton} type="button" onClick={() => fileInputRef.current?.click()}>
+                                                {uploading ? 'Uploading...' : 'Upload PDF'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.panelToggleButton}
+                                                onClick={() => setLeftCollapsed(true)}
+                                                aria-label="Collapse document panel"
                                             >
-                                                <div className={styles.docItemTop}>
-                                                    <span className={styles.docName}>{document.name}</span>
-                                                    <span className={`${styles.statusChip} ${getStatusClass(document.status)}`}>{document.status}</span>
-                                                </div>
-                                                <div className={styles.docMeta}>
-                                                    {document.pages} pages · {document.chunks} chunks · {formatRelativeTime(document.created_at)}
-                                                </div>
-                                                <div className={styles.docMeta}>
-                                                    {document.stage || document.error || 'Ready for conversation'}
-                                                </div>
-                                                <div className={styles.docActions}>
-                                                    <a
-                                                        className={styles.ghostButton}
-                                                        href={apiUrl(`/api/documents/${document.id}/pdf`)}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        onClick={(event) => event.stopPropagation()}
-                                                    >
-                                                        Open PDF
-                                                    </a>
-                                                    <button
-                                                        className={styles.dangerButton}
-                                                        type="button"
-                                                        onClick={(event) => {
-                                                            event.stopPropagation();
-                                                            void removeDocument(document.id);
-                                                        }}
-                                                    >
-                                                        Delete
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        ))}
+                                                Collapse
+                                            </button>
+                                        </div>
                                     </div>
-                                </div>
-                            </article>
 
-                            <article className={styles.card}>
-                                <div className={styles.cardHeader}>
-                                    <div className={styles.cardTitle}>Active document</div>
-                                    <span className={`${styles.statusChip} ${selectedDoc ? getStatusClass(selectedDoc.status) : styles.statusDefault}`}>
-                                        {selectedDoc ? selectedDoc.status : 'none'}
-                                    </span>
-                                </div>
+                                    <div className={styles.cardBody}>
+                                        <div className={styles.uploadArea}>
+                                            <p className={styles.uploadHint}>
+                                                Add a PDF to index it in the same backend used by the demo UI. Large files will take a moment to move from pending to ready.
+                                            </p>
+                                            <input
+                                                ref={fileInputRef}
+                                                type="file"
+                                                accept="application/pdf"
+                                                hidden
+                                                onChange={handleUpload}
+                                            />
 
-                                <div className={styles.cardBody}>
-                                    {selectedDoc ? (
-                                        <div className={styles.metaGrid}>
-                                            <div className={styles.metaRow}>
-                                                <span className={styles.metaLabel}>Document</span>
-                                                <span className={styles.metaValue}>{selectedDoc.name}</span>
-                                            </div>
-                                            <div className={styles.metaRow}>
-                                                <span className={styles.metaLabel}>Backend</span>
-                                                <span className={styles.metaValue}>
-                                                    {selectedDoc.backend || '—'} · {selectedDoc.model || '—'}
-                                                </span>
-                                            </div>
-                                            <div className={styles.metaRow}>
-                                                <span className={styles.metaLabel}>Counts</span>
-                                                <span className={styles.metaValue}>
-                                                    {selectedDoc.pages} pages · {selectedDoc.chunks} chunks · {selectedDoc.table_chunks} tables · {selectedDoc.image_chunks} images
-                                                </span>
-                                            </div>
-                                            <div className={styles.metaRow}>
-                                                <span className={styles.metaLabel}>Status</span>
-                                                <span className={styles.metaValue}>{selectedDoc.stage || selectedDoc.error || 'Ready to chat'}</span>
+                                            <div className={styles.statsRow}>
+                                                <div className={styles.stat}>
+                                                    <span className={styles.statValue}>{formatNumber(documents.length)}</span>
+                                                    <span className={styles.statLabel}>Documents indexed</span>
+                                                </div>
+                                                <div className={styles.stat}>
+                                                    <span className={styles.statValue}>{selectedDoc ? formatNumber(selectedDoc.pages) : '0'}</span>
+                                                    <span className={styles.statLabel}>Pages in focus</span>
+                                                </div>
+                                                <div className={styles.stat}>
+                                                    <span className={styles.statValue}>{selectedDoc ? formatNumber(selectedDoc.chunks) : '0'}</span>
+                                                    <span className={styles.statLabel}>Chunks available</span>
+                                                </div>
                                             </div>
                                         </div>
-                                    ) : (
-                                        <div className={styles.emptyState}>
-                                            <strong>Choose a document to start.</strong>
-                                            <span>Once a PDF is ready, the chat panel will stream grounded answers and show the supporting citations.</span>
+                                    </div>
+                                </article>
+
+                                <article className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div className={styles.cardTitle}>Indexed documents</div>
+                                        <span className={styles.miniChip}>{selectedDoc ? 'Active' : 'No document selected'}</span>
+                                    </div>
+
+                                    <div className={styles.cardBody}>
+                                        <div className={styles.docList}>
+                                            {documents.length === 0 ? (
+                                                <div className={styles.emptyState}>
+                                                    <strong>No PDFs uploaded yet.</strong>
+                                                    <span>Upload one to unlock grounded questions, citations, and the live PDF link.</span>
+                                                </div>
+                                            ) : null}
+
+                                            {documents.map((document) => (
+                                                <div
+                                                    key={document.id}
+                                                    className={`${styles.docItem} ${selectedDocId === document.id ? styles.docItemActive : ''}`}
+                                                    role="button"
+                                                    tabIndex={0}
+                                                    onClick={() => selectDocument(document.id)}
+                                                    onKeyDown={(event) => {
+                                                        if (event.key === 'Enter' || event.key === ' ') {
+                                                            event.preventDefault();
+                                                            selectDocument(document.id);
+                                                        }
+                                                    }}
+                                                >
+                                                    <div className={styles.docItemTop}>
+                                                        <span className={styles.docName}>{document.name}</span>
+                                                        <span className={`${styles.statusChip} ${getStatusClass(document.status)}`}>{document.status}</span>
+                                                    </div>
+                                                    <div className={styles.docMeta}>
+                                                        {document.pages} pages · {document.chunks} chunks · {formatRelativeTime(document.created_at)}
+                                                    </div>
+                                                    <div className={styles.docMeta}>
+                                                        {document.stage || document.error || 'Ready for conversation'}
+                                                    </div>
+                                                    <div className={styles.docActions}>
+                                                        <a
+                                                            className={styles.ghostButton}
+                                                            href={apiUrl(`/api/documents/${document.id}/pdf`)}
+                                                            target="_blank"
+                                                            rel="noreferrer"
+                                                            onClick={(event) => event.stopPropagation()}
+                                                        >
+                                                            Open PDF
+                                                        </a>
+                                                        <button
+                                                            className={styles.dangerButton}
+                                                            type="button"
+                                                            onClick={(event) => {
+                                                                event.stopPropagation();
+                                                                void removeDocument(document.id);
+                                                            }}
+                                                        >
+                                                            Delete
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            ))}
                                         </div>
-                                    )}
-                                </div>
-                            </article>
-                        </div>
+                                    </div>
+                                </article>
+
+                                <article className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div className={styles.cardTitle}>Active document</div>
+                                        <span className={`${styles.statusChip} ${selectedDoc ? getStatusClass(selectedDoc.status) : styles.statusDefault}`}>
+                                            {selectedDoc ? selectedDoc.status : 'none'}
+                                        </span>
+                                    </div>
+
+                                    <div className={styles.cardBody}>
+                                        {selectedDoc ? (
+                                            <div className={styles.metaGrid}>
+                                                <div className={styles.metaRow}>
+                                                    <span className={styles.metaLabel}>Document</span>
+                                                    <span className={styles.metaValue}>{selectedDoc.name}</span>
+                                                </div>
+                                                <div className={styles.metaRow}>
+                                                    <span className={styles.metaLabel}>Backend</span>
+                                                    <span className={styles.metaValue}>
+                                                        {selectedDoc.backend || '—'} · {selectedDoc.model || '—'}
+                                                    </span>
+                                                </div>
+                                                <div className={styles.metaRow}>
+                                                    <span className={styles.metaLabel}>Counts</span>
+                                                    <span className={styles.metaValue}>
+                                                        {selectedDoc.pages} pages · {selectedDoc.chunks} chunks · {selectedDoc.table_chunks} tables · {selectedDoc.image_chunks} images
+                                                    </span>
+                                                </div>
+                                                <div className={styles.metaRow}>
+                                                    <span className={styles.metaLabel}>Status</span>
+                                                    <span className={styles.metaValue}>{selectedDoc.stage || selectedDoc.error || 'Ready to chat'}</span>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <div className={styles.emptyState}>
+                                                <strong>Choose a document to start.</strong>
+                                                <span>Once a PDF is ready, the chat panel will stream grounded answers and show the supporting citations.</span>
+                                            </div>
+                                        )}
+                                    </div>
+                                </article>
+                            </div>
+                        )}
 
                         <div className={styles.column}>
                             <article className={`${styles.card} ${styles.chatCard}`}>
@@ -847,6 +1029,28 @@ export default function DemoPage() {
                                         </div>
 
                                         <div className={styles.chipRow}>
+                                            <select
+                                                className={styles.chatHistorySelect}
+                                                value={activeChatSession?.id ?? ''}
+                                                onChange={(event) => {
+                                                    const sessionId = event.target.value;
+                                                    if (!sessionId) {
+                                                        setActiveChatId(null);
+                                                        return;
+                                                    }
+
+                                                    loadChatSession(sessionId);
+                                                }}
+                                                disabled={!selectedDoc || selectedDocSessions.length === 0}
+                                                aria-label="Chat history"
+                                            >
+                                                <option value="">Chat history</option>
+                                                {selectedDocSessions.map((session) => (
+                                                    <option key={session.id} value={session.id}>
+                                                        {session.title} · {formatSessionTime(session.updatedAt)}
+                                                    </option>
+                                                ))}
+                                            </select>
                                             <button className={styles.ghostButton} type="button" onClick={resetConversation} disabled={!selectedDoc}>
                                                 New chat
                                             </button>
@@ -1029,70 +1233,93 @@ export default function DemoPage() {
                             </article>
                         </div>
 
-                        <aside className={styles.sidePanel}>
-                            <article className={`${styles.card} ${styles.sideCard}`}>
-                                <div className={styles.cardHeader}>
-                                    <div className={styles.cardTitle}>Retrieved chunk</div>
-                                    <span className={styles.miniChip}>{selectedCitation ? 'Open' : 'Waiting'}</span>
-                                </div>
+                        {rightCollapsed ? (
+                            <aside className={`${styles.collapsedRail} ${styles.collapsedRailRight}`}>
+                                <button
+                                    type="button"
+                                    className={styles.panelRailButton}
+                                    onClick={() => setRightCollapsed(false)}
+                                    aria-label="Show retrieved chunk panel"
+                                >
+                                    Show chunk
+                                </button>
+                            </aside>
+                        ) : (
+                            <aside className={styles.sidePanel}>
+                                <article className={`${styles.card} ${styles.sideCard}`}>
+                                    <div className={styles.cardHeader}>
+                                        <div className={styles.cardTitle}>Retrieved chunk</div>
+                                        <div className={styles.headerActions}>
+                                            <span className={styles.miniChip}>{selectedCitation ? 'Open' : 'Waiting'}</span>
+                                            <button
+                                                type="button"
+                                                className={styles.panelToggleButton}
+                                                onClick={() => setRightCollapsed(true)}
+                                                aria-label="Collapse retrieved chunk panel"
+                                            >
+                                                Collapse
+                                            </button>
+                                        </div>
+                                    </div>
 
-                                <div className={styles.cardBody}>
-                                    {selectedCitation ? (
-                                        <div className={styles.sidePanelContent}>
-                                            <div className={styles.metaGrid}>
-                                                <div className={styles.metaRow}>
-                                                    <span className={styles.metaLabel}>Citation</span>
-                                                    <span className={styles.metaValue}>[{selectedCitation.citation}]</span>
-                                                </div>
-                                                <div className={styles.metaRow}>
-                                                    <span className={styles.metaLabel}>Location</span>
-                                                    <span className={styles.metaValue}>
-                                                        <a
-                                                            className={styles.sideLink}
-                                                            href={selectedDoc ? `${apiUrl(`/api/documents/${selectedDoc.id}/pdf`)}#page=${selectedCitation.page}` : '#'}
-                                                            target="_blank"
-                                                            rel="noreferrer"
-                                                        >
-                                                            Page {selectedCitation.page}
-                                                        </a>{' '}
-                                                        · chunk {selectedCitation.chunk_id} · {selectedCitation.kind}
-                                                    </span>
-                                                </div>
-                                                <div className={styles.metaRow}>
-                                                    <span className={styles.metaLabel}>Scores</span>
-                                                    <span className={styles.metaValue}>
-                                                        dense {selectedCitation.dense_score.toFixed(3)} · sparse {selectedCitation.sparse_score.toFixed(3)} · rerank {selectedCitation.rerank_score.toFixed(3)}
-                                                    </span>
-                                                </div>
-                                                {selectedCitation.image_file ? (
+                                    <div className={styles.cardBody}>
+                                        {selectedCitation ? (
+                                            <div className={styles.sidePanelContent}>
+                                                <div className={styles.metaGrid}>
                                                     <div className={styles.metaRow}>
-                                                        <span className={styles.metaLabel}>Image</span>
-                                                        <a
-                                                            className={styles.sideLink}
-                                                            href={selectedDoc ? apiUrl(`/api/documents/${selectedDoc.id}/images/${selectedCitation.image_file}`) : '#'}
-                                                            target="_blank"
-                                                            rel="noreferrer"
-                                                        >
-                                                            Open extracted image
-                                                        </a>
+                                                        <span className={styles.metaLabel}>Citation</span>
+                                                        <span className={styles.metaValue}>[{selectedCitation.citation}]</span>
                                                     </div>
-                                                ) : null}
-                                            </div>
+                                                    <div className={styles.metaRow}>
+                                                        <span className={styles.metaLabel}>Location</span>
+                                                        <span className={styles.metaValue}>
+                                                            <a
+                                                                className={styles.sideLink}
+                                                                href={selectedDoc ? `${apiUrl(`/api/documents/${selectedDoc.id}/pdf`)}#page=${selectedCitation.page}` : '#'}
+                                                                target="_blank"
+                                                                rel="noreferrer"
+                                                            >
+                                                                Page {selectedCitation.page}
+                                                            </a>{' '}
+                                                            · chunk {selectedCitation.chunk_id} · {selectedCitation.kind}
+                                                        </span>
+                                                    </div>
+                                                    <div className={styles.metaRow}>
+                                                        <span className={styles.metaLabel}>Scores</span>
+                                                        <span className={styles.metaValue}>
+                                                            dense {selectedCitation.dense_score.toFixed(3)} · sparse {selectedCitation.sparse_score.toFixed(3)} · rerank {selectedCitation.rerank_score.toFixed(3)}
+                                                        </span>
+                                                    </div>
+                                                    {selectedCitation.image_file ? (
+                                                        <div className={styles.metaRow}>
+                                                            <span className={styles.metaLabel}>Image</span>
+                                                            <a
+                                                                className={styles.sideLink}
+                                                                href={selectedDoc ? apiUrl(`/api/documents/${selectedDoc.id}/images/${selectedCitation.image_file}`) : '#'}
+                                                                target="_blank"
+                                                                rel="noreferrer"
+                                                            >
+                                                                Open extracted image
+                                                            </a>
+                                                        </div>
+                                                    ) : null}
+                                                </div>
 
-                                            <div className={styles.sideEvidenceBlock}>
-                                                <span className={styles.metaLabel}>Embedding / source text</span>
-                                                <div className={styles.sideEvidenceText}>{selectedCitation.text}</div>
+                                                <div className={styles.sideEvidenceBlock}>
+                                                    <span className={styles.metaLabel}>Embedding / source text</span>
+                                                    <div className={styles.sideEvidenceText}>{selectedCitation.text}</div>
+                                                </div>
                                             </div>
-                                        </div>
-                                    ) : (
-                                        <div className={styles.emptyState}>
-                                            <strong>No citation selected.</strong>
-                                            <span>Click a citation chip in the answer to inspect the retrieved chunk here.</span>
-                                        </div>
-                                    )}
-                                </div>
-                            </article>
-                        </aside>
+                                        ) : (
+                                            <div className={styles.emptyState}>
+                                                <strong>No chunk selected.</strong>
+                                                <span>Click a citation in the conversation to load evidence, location, and scores here.</span>
+                                            </div>
+                                        )}
+                                    </div>
+                                </article>
+                            </aside>
+                        )}
                     </section>
                 </div>
             </main>
