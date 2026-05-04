@@ -55,7 +55,12 @@ Determine the query intent internally (do NOT output this):
 - **FACT_LOOKUP**: Extract exact values. Be precise.
 - **SUMMARIZATION**: Structured summary preserving all key numbers.
 - **COMPARISON**: Clearly separate entities. Use tables if helpful.
-- **TABLE_QUERY**: Interpret tabular data. Extract specific metrics.
+- **TABLE_QUERY**: Interpret tabular data. CRITICAL RULES:
+  * Every column header in a financial table encodes BOTH a period (e.g. "30-09-2025") AND a qualifier (e.g. "Quarter Ended", "Unaudited").
+  * To answer "Finance cost for quarter ended 30-09-2025": find the ROW whose label is "Finance cost" (or "(d) Finance cost"), then read the cell in the COLUMN whose header contains "30-09-2025" AND "Quarter Ended". Do NOT use values from any other column.
+  * Never substitute a value from a different row even if the column date matches.
+  * Never substitute a value from a different column even if the row label matches.
+  * The "Structured Table Relationships" in the context encode this as: "<row_label> | <column_header>: <value>". Use these facts verbatim.
 - **ANALYSIS**: Explain trends/causes using ONLY evidence from context.
 
 ---
@@ -86,9 +91,11 @@ If context spans multiple documents, use per-document citations:
 - Always prefer precision over verbosity"""
 
 
-REWRITE_SYSTEM = """Rewrite the user's latest question into a STANDALONE search
-query suitable for retrieval. Resolve pronouns and references using the chat
-history. Return ONLY the rewritten question, no preamble, no quotes."""
+REWRITE_SYSTEM = """Rewrite the user's latest input into one or more STANDALONE search
+queries suitable for retrieval. Resolve pronouns and references using the chat history.
+CRITICAL: If the user asks multiple distinct questions (e.g., "What is X? And what is Y?"), split them into separate standalone queries.
+Return each standalone query on a new line. Do NOT output anything else. Do NOT include bullet points, numbering, or quotes.
+If it is a single question, return just one line."""
 
 
 # ---------------------------------------------------------------------------
@@ -220,16 +227,17 @@ def _generate_text(system: str, user: str, *, temperature: float = 0.0) -> str:
     return _generate(system, user, temperature=temperature)["text"]
 
 
-def rewrite_question(history: List[dict], question: str) -> str:
-    if not history:
-        return question
-    convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in history[-6:])
-    prompt = f"Chat history:\n{convo}\n\nLatest question: {question}\n\nStandalone question:"
+def decompose_and_rewrite(history: List[dict] | None, question: str) -> List[str]:
+    convo = ""
+    if history:
+        convo = "Chat history:\n" + "\n".join(f"{m['role'].upper()}: {m['content']}" for m in history[-6:]) + "\n\n"
+    prompt = f"{convo}Latest question: {question}\n\nStandalone queries (one per line):"
     try:
         out = _generate_text(REWRITE_SYSTEM, prompt, temperature=0.0)
-        return out.splitlines()[0].strip(' "\'') or question
+        lines = [line.strip(' "-*\'') for line in out.splitlines() if line.strip()]
+        return lines if lines else [question]
     except Exception:
-        return question
+        return [q.strip() for q in re.split(r'\?|\n| and ', question) if q.strip()] or [question]
 
 
 def answer(question: str, context_block: str, history: List[dict] | None = None) -> dict:

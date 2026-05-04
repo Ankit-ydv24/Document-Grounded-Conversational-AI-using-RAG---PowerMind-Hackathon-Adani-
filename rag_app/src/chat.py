@@ -145,21 +145,28 @@ class ConversationalRAG:
         self.history.clear()
 
     def ask(self, question: str) -> Turn:
-        rewritten = llm.rewrite_question(self.history, question) if self.history else question
+        sub_queries = llm.decompose_and_rewrite(self.history, question)
+        rewritten = " | ".join(sub_queries)
 
         # Adapt top_k to question type — broad asks need more recall to be COMPLETE.
         eff_k = _effective_top_k(question, self.top_k)
 
-        # Expand "Q2 FY26" → "...quarter ended 30-09-2025" so retrieval matches
-        # the document's date-ended terminology even when the user uses shorthand.
-        # The LLM still receives the original question (and the chunks it cites).
-        search_q = expand_fiscal_terms(rewritten)
+        all_hits: dict[str, Hit] = {}
+        for sub_q in sub_queries:
+            # Expand "Q2 FY26" → "...quarter ended 30-09-2025"
+            search_q = expand_fiscal_terms(sub_q)
 
-        if rerank.is_enabled():
-            candidates = self.retriever.search(search_q, k=max(RERANK_CANDIDATE_K, eff_k * 3))
-            hits = rerank.rerank(search_q, candidates, top_k=eff_k)
-        else:
-            hits = self.retriever.search(search_q, k=eff_k)
+            if rerank.is_enabled():
+                candidates = self.retriever.search(search_q, k=max(RERANK_CANDIDATE_K, eff_k * 3))
+                sub_hits = rerank.rerank(search_q, candidates, top_k=eff_k)
+            else:
+                sub_hits = self.retriever.search(search_q, k=eff_k)
+            
+            for h in sub_hits:
+                if h.chunk.citation not in all_hits or h.score > all_hits[h.chunk.citation].score:
+                    all_hits[h.chunk.citation] = h
+
+        hits = sorted(all_hits.values(), key=lambda x: x.score, reverse=True)[:eff_k * len(sub_queries)]
 
         # Refusal logic: if the best chunk is weak on both signals, don't even ask the LLM.
         refused = False

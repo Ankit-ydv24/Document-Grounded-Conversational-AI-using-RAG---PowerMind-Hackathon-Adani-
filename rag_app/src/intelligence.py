@@ -170,10 +170,23 @@ class DocumentIntelligenceRAG:
         if not scoped_retriever.doc_ids:
             return self._record(question, question, llm.NOT_FOUND_DOCUMENTS, FACTUAL, [], {}, True)
 
-        rewritten = llm.rewrite_question(self.history, question) if self.history else question
+        sub_queries = llm.decompose_and_rewrite(self.history, question)
+        rewritten = " | ".join(sub_queries)
         intent = route_query(rewritten)
-        search_q = expand_fiscal_terms(rewritten)
-        hits = self._retrieve(search_q, intent, scoped_retriever)
+
+        all_hits: dict[str, Hit] = {}
+        for sub_q in sub_queries:
+            search_q = expand_fiscal_terms(sub_q)
+            sub_hits = self._retrieve(search_q, intent, scoped_retriever)
+            for h in sub_hits:
+                # Multi-doc RAG combines multiple hits, we dedup by citation
+                if h.chunk.citation not in all_hits or h.dense_score > all_hits[h.chunk.citation].dense_score:
+                    all_hits[h.chunk.citation] = h
+
+        # Sort hits primarily by dense_score as RRF scores are isolated to their query
+        hits = sorted(all_hits.values(), key=lambda x: x.dense_score, reverse=True)
+        k_limit = self._effective_top_k(rewritten, intent) * len(sub_queries)
+        hits = hits[:k_limit]
 
         refused = self._insufficient(hits)
         if refused:
